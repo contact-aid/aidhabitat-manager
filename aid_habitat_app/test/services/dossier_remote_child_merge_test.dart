@@ -378,6 +378,40 @@ void main() {
     expect(row['remote_revision'], '33333333-3333-4333-8333-333333333333');
   });
 
+  test(
+    "l'accusé d'une liste fusionnée par le serveur l'applique en local",
+    () async {
+      Map<String, dynamic> reco(String id, String note) => {
+        'id': id,
+        'wikiItemId': 'wiki',
+        'customTitle': '',
+        'note': note,
+      };
+      final sent = [reco('a', 'a')];
+      await db.insert('visit_recommendations', {
+        'local_id': 'reco-local',
+        'dossier_local_id': 'dossier-1',
+        'items_json': jsonEncode(sent),
+        'updated_at': '2026-11-26T09:00:00.000Z',
+        'sync_state': 'pendingSync',
+      });
+      await SyncRepository(
+        database: LocalDatabase.forTesting(db),
+      ).storeVisitRecommendationsRemoteRevision(
+        dossierId: 'dossier-1',
+        revision: '33333333-3333-4333-8333-333333333333',
+        sentItems: sent,
+        mergedItems: [reco('a', 'corrigée sur le web'), reco('w', 'web')],
+      );
+      final row = (await db.query('visit_recommendations')).single;
+      final items = (jsonDecode(row['items_json'] as String) as List)
+          .map((item) => '${item['id']}:${item['note']}')
+          .toList();
+      expect(items, ['a:corrigée sur le web', 'w:web']);
+      expect(row['remote_revision'], '33333333-3333-4333-8333-333333333333');
+    },
+  );
+
   group('ServerClock', () {
     test("mesure l'écart avec le serveur au milieu de l'aller-retour", () {
       final start = DateTime.utc(2026, 11, 26, 10);

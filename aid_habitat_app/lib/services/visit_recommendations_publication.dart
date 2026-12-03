@@ -156,6 +156,9 @@ VisitRecommendationsPublicationPlan planVisitRecommendationsPublication({
       'writeId': normalizedWriteId,
       'expectedRevision': normalizedRevision,
       'items': _cloneItems(publishedItems),
+      // This build applies the list returned by the server, so the server
+      // may merge it with another device's edits instead of replacing.
+      'merge': true,
     },
   );
 }
@@ -176,4 +179,68 @@ List<Map<String, dynamic>> mergePublishedRecommendationsWithLocalDrafts({
     ..._cloneItems(remotePublishedItems),
     ..._cloneItems(localItems.where(_isLocalOnly)),
   ];
+}
+
+
+String _itemId(Map<String, dynamic> item) =>
+    (item['id']?.toString() ?? '').trim();
+
+/// What the user authored in one recommendation. Library details and
+/// timestamps are not part of it.
+String visitRecommendationContentKey(Map<String, dynamic> item) => jsonEncode([
+  _itemId(item),
+  (item['wikiItemId']?.toString() ?? '').trim(),
+  (item['customTitle']?.toString() ?? '').trim(),
+  item['note']?.toString() ?? '',
+]);
+
+/// Brings the list merged by the server into the local list after a
+/// publication. [sent] is the published list of the request, [returned] the
+/// server's answer and [local] the current local list, which the user may
+/// have edited while the request was in flight.
+///
+/// - a recommendation left untouched since the request takes the server's
+///   version, or disappears when the server no longer has it;
+/// - one edited or removed locally since the request stays as it is locally:
+///   that change belongs to the next publication;
+/// - one the server added is added; local-only drafts are always kept.
+List<Map<String, dynamic>> applyMergedVisitRecommendations({
+  required List<Map<String, dynamic>> sent,
+  required List<Map<String, dynamic>> returned,
+  required List<Map<String, dynamic>> local,
+}) {
+  if (returned.any(_isDraft)) {
+    throw const FormatException(
+      'A published recommendation snapshot cannot contain drafts',
+    );
+  }
+  final sentById = {for (final item in sent) _itemId(item): item};
+  final returnedById = {for (final item in returned) _itemId(item): item};
+  final localIds = <String>{};
+  final result = <Map<String, dynamic>>[];
+  for (final item in _cloneItems(local)) {
+    final id = _itemId(item);
+    localIds.add(id);
+    if (_isLocalOnly(item)) {
+      result.add(item);
+      continue;
+    }
+    final sentItem = sentById[id];
+    final untouched =
+        sentItem != null &&
+        visitRecommendationContentKey(sentItem) ==
+            visitRecommendationContentKey(item);
+    final remote = returnedById[id];
+    if (!untouched) {
+      result.add(item);
+    } else if (remote != null) {
+      result.add(_cloneItems([remote]).single);
+    }
+  }
+  for (final remote in _cloneItems(returned)) {
+    final id = _itemId(remote);
+    if (localIds.contains(id) || sentById.containsKey(id)) continue;
+    result.add(remote);
+  }
+  return result;
 }

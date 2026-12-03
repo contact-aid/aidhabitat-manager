@@ -153,10 +153,9 @@ export const validateVisitRecommendationsEnvelope = ({ dossierId, envelope }) =>
     writeId,
     expectedRevision,
     items,
-    // Edit time of the list on the device, already corrected by the device
-    // with its measured offset to the server clock. Not part of the hash: a
-    // replay of the same content keeps its identity.
-    editedAt: envelope.editedAt ?? null,
+    // The device applies the list returned by the server, so the server may
+    // answer with a merged list instead of the exact request.
+    mergeAware: envelope.merge === true,
     requestHash: hashVisitRecommendationsRequest({
       dossierId: normalizedDossierId,
       items,
@@ -210,22 +209,6 @@ const normalizePublishedItems = async (items, resolveWikiItem) => {
   }));
 };
 
-/**
- * Normalizes the device edit time. A time ahead of the server clock is
- * clamped to the server time: a fast device clock must never make a list win
- * every future comparison.
- */
-const parseEditedAt = (value, nowIso) => {
-  if (value == null || value === '') return null;
-  const editedMs = Date.parse(stringValue(value));
-  if (!Number.isFinite(editedMs)) {
-    fail(400, 'VISIT_RECOMMENDATIONS_EDITED_AT_INVALID');
-  }
-  const nowMs = Date.parse(nowIso);
-  return new Date(Number.isFinite(nowMs) ? Math.min(editedMs, nowMs) : editedMs)
-    .toISOString();
-};
-
 const itemContentKey = (item) => JSON.stringify(canonicalize({
   id: stringValue(item?.id).trim(),
   wikiItemId: stringValue(item?.wikiItemId).trim(),
@@ -233,19 +216,106 @@ const itemContentKey = (item) => JSON.stringify(canonicalize({
   note: stringValue(item?.note),
 }));
 
+const itemId = (item) => stringValue(item?.id).trim();
+
+/** Short fingerprint of what the user authored in one recommendation. */
+export const visitRecommendationItemFingerprint = (item) => (
+  createHash('sha256').update(itemContentKey(item)).digest('hex').slice(0, 16)
+);
+
 /**
  * Items of [loser] that would no longer exist after [winner] is kept: absent
- * ids always, and also changed content when the two lists are concurrent.
+ * ids always, and also changed content when [includeChanged] is set.
  */
 export const lostVisitRecommendationItems = (loser, winner, { includeChanged = false } = {}) => {
   const winnerById = new Map(
-    (Array.isArray(winner) ? winner : []).map((item) => [stringValue(item?.id).trim(), item]),
+    (Array.isArray(winner) ? winner : []).map((item) => [itemId(item), item]),
   );
   return (Array.isArray(loser) ? loser : []).filter((item) => {
-    const match = winnerById.get(stringValue(item?.id).trim());
+    const match = winnerById.get(itemId(item));
     if (!match) return true;
     return includeChanged && itemContentKey(match) !== itemContentKey(item);
   });
+};
+
+const editTimeMs = (item, nowMs) => {
+  const parsed = Date.parse(stringValue(item?.updatedAt));
+  if (!Number.isFinite(parsed)) return NaN;
+  // A device clock ahead of the server must not win every later comparison.
+  return Number.isFinite(nowMs) ? Math.min(parsed, nowMs) : parsed;
+};
+
+/**
+ * Merges a list published from an older revision with the list the server
+ * holds now, one recommendation at a time.
+ *
+ * [base] maps item id to its fingerprint in the revision the device started
+ * from, or is null when that revision is no longer known. With a base:
+ * - an item only one side changed takes that side's version;
+ * - an item only one side removed is removed, unless the other side changed
+ *   it meanwhile (a modification is never destroyed by a removal);
+ * - an item both sides changed keeps the later edit (item `updatedAt`).
+ * Without a base nothing is ever removed, and differing items are decided by
+ * edit time. Every version that does not survive is returned in `archived`.
+ */
+export const mergeVisitRecommendationItems = ({ base = null, server, incoming, now }) => {
+  const nowMs = Date.parse(stringValue(now));
+  const serverItems = Array.isArray(server) ? server : [];
+  const incomingItems = Array.isArray(incoming) ? incoming : [];
+  const serverById = new Map(serverItems.map((item) => [itemId(item), item]));
+  const incomingIds = new Set(incomingItems.map(itemId));
+  const baseOf = (id) => (base instanceof Map ? base.get(id) : undefined);
+  const items = [];
+  const archived = [];
+
+  for (const mine of incomingItems) {
+    const id = itemId(mine);
+    const theirs = serverById.get(id);
+    const known = baseOf(id);
+    const mineUnchanged = known !== undefined && visitRecommendationItemFingerprint(mine) === known;
+    if (!theirs) {
+      // Removed on the server while this device left it untouched: stays removed.
+      if (mineUnchanged) continue;
+      items.push(mine);
+      continue;
+    }
+    if (itemContentKey(theirs) === itemContentKey(mine)) {
+      items.push(theirs);
+      continue;
+    }
+    if (mineUnchanged) {
+      items.push(theirs);
+      continue;
+    }
+    if (known !== undefined && visitRecommendationItemFingerprint(theirs) === known) {
+      items.push(mine);
+      continue;
+    }
+    const mineMs = editTimeMs(mine, nowMs);
+    const theirsMs = editTimeMs(theirs, nowMs);
+    const mineWins = Number.isFinite(mineMs) && (!Number.isFinite(theirsMs) || mineMs > theirsMs);
+    if (mineWins) {
+      items.push(mine);
+      archived.push({ id, reason: 'older_server_edit', lost: theirs, kept: mine });
+    } else {
+      items.push(theirs);
+      archived.push({ id, reason: 'older_device_edit', lost: mine, kept: theirs });
+    }
+  }
+
+  for (const theirs of serverItems) {
+    const id = itemId(theirs);
+    if (incomingIds.has(id)) continue;
+    const known = baseOf(id);
+    if (known !== undefined && visitRecommendationItemFingerprint(theirs) === known) {
+      // The device removed an item nobody changed meanwhile.
+      archived.push({ id, reason: 'removed', lost: theirs, kept: null });
+      continue;
+    }
+    items.push(theirs);
+  }
+
+  return { items, archived };
 };
 
 const requireStore = (store) => {
@@ -261,18 +331,25 @@ const requireStore = (store) => {
  * or atomically create it when expectedRevision is null. It must never emulate
  * this contract with a delete/create loop.
  *
- * With [resolveByEditTime], a list built from an older revision is not
- * rejected outright: the real edit time of the list (sent by the device as
- * `editedAt`) decides. The later edit wins, never the later arrival. Every
- * item that the winning list would make disappear is first handed to
- * [archive]; if archiving fails nothing is written. Devices that do not send
- * an edit time keep the strict revision check.
+ * A list built from an older revision is handled in one of three ways:
+ * - [mergeConcurrent] and a device that declares `merge: true`: the two lists
+ *   are merged one recommendation at a time (mergeVisitRecommendationItems).
+ *   The device must apply the returned list, which can differ from its own.
+ * - otherwise [preferLocal]: the incoming list replaces the stored one (the
+ *   behaviour older builds rely on);
+ * - otherwise a revision conflict.
+ * Every recommendation version that does not survive is first handed to
+ * [archive]; if archiving fails nothing is written. [history] remembers the
+ * fingerprints of recent revisions so that a merge knows what each side
+ * started from; it is optional and its failures never block a publication.
  */
 export const createVisitRecommendationsPublisher = ({
   store,
   resolveWikiItem,
   now = () => new Date().toISOString(),
-  resolveByEditTime = false,
+  preferLocal = false,
+  mergeConcurrent = false,
+  history = null,
   archive = null,
 }) => {
   requireStore(store);
@@ -283,12 +360,31 @@ export const createVisitRecommendationsPublisher = ({
     throw new TypeError('archive must be a function');
   }
 
-  const archiveLost = async (entry) => {
-    if (!archive || entry.items.length === 0) return;
+  const archiveLost = async (entries, context) => {
+    if (!archive || entries.length === 0) return;
     try {
-      await archive(cloneJson(entry));
+      await archive(cloneJson(entries), context);
     } catch (cause) {
       fail(503, 'VISIT_RECOMMENDATIONS_ARCHIVE_FAILED', { cause });
+    }
+  };
+
+  const readBase = async (dossierId, revision) => {
+    if (revision == null) return new Map();
+    try {
+      const known = await history?.read(dossierId, revision);
+      return known instanceof Map ? known : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const remember = async (snapshot) => {
+    try {
+      await history?.record(snapshot.dossierId, snapshot.revision, snapshot.items);
+    } catch {
+      // The history only improves later merges; a missing entry falls back to
+      // the merge that never removes anything.
     }
   };
 
@@ -298,15 +394,16 @@ export const createVisitRecommendationsPublisher = ({
       mutation.items,
       resolveWikiItem,
     );
-    for (let attempt = 0; attempt < (resolveByEditTime ? 2 : 1); attempt++) {
+    const canMerge = mergeConcurrent && mutation.mergeAware;
+    const attempts = canMerge || preferLocal ? 2 : 1;
+    for (let attempt = 0; attempt < attempts; attempt++) {
       const requestNow = now();
-      const editedAt = resolveByEditTime
-        ? parseEditedAt(mutation.editedAt, requestNow)
-        : null;
       const before = await store.read(mutation.dossierId);
 
       if (before?.lastWriteId === mutation.writeId) {
-        if (!matchesAppliedWrite(before, mutation)) {
+        // A merged write stores the merged list, whose hash differs from the
+        // request: the write id alone identifies the replay.
+        if (!matchesAppliedWrite(before, mutation) && !canMerge) {
           fail(409, 'VISIT_RECOMMENDATIONS_WRITE_ID_REUSED', {
             observed: snapshotForClient(before),
           });
@@ -320,62 +417,60 @@ export const createVisitRecommendationsPublisher = ({
 
       const currentRevision = before?.revision ?? null;
       const revisionMatches = currentRevision === mutation.expectedRevision;
-      const beforeEditedMs = Date.parse(stringValue(before?.updatedAt));
-      if (!revisionMatches) {
-        if (!editedAt || before == null) {
-          fail(409, 'VISIT_RECOMMENDATIONS_REVISION_CONFLICT', {
-            observed: snapshotForClient(before),
-          });
+      let nextItems = publishedItems;
+      let lost;
+      let merged = false;
+      if (revisionMatches) {
+        lost = lostVisitRecommendationItems(before?.items, publishedItems)
+          .map((item) => ({ id: itemId(item), reason: 'removed', lost: item, kept: null }));
+      } else if (!before) {
+        // The device expected a list that no longer exists: nothing to merge.
+        if (!canMerge && !preferLocal) {
+          fail(409, 'VISIT_RECOMMENDATIONS_REVISION_CONFLICT', { observed: null });
         }
-        if (Number.isFinite(beforeEditedMs) && Date.parse(editedAt) <= beforeEditedMs) {
-          // The stored list was edited later: it stays, the incoming one is
-          // archived so that nothing typed on this device is destroyed.
-          await archiveLost({
-            dossierId: mutation.dossierId,
-            archivedAt: requestNow,
-            reason: 'older_edit_rejected',
-            items: lostVisitRecommendationItems(publishedItems, before.items, {
-              includeChanged: true,
-            }),
-            lostWriteId: mutation.writeId,
-            lostEditedAt: editedAt,
-            keptRevision: before.revision,
-            keptEditedAt: before.updatedAt,
-          });
-          fail(409, 'VISIT_RECOMMENDATIONS_SUPERSEDED', {
-            observed: snapshotForClient(before),
-          });
-        }
+        lost = [];
+      } else if (canMerge) {
+        const outcome = mergeVisitRecommendationItems({
+          base: await readBase(mutation.dossierId, mutation.expectedRevision),
+          server: before.items,
+          incoming: publishedItems,
+          now: requestNow,
+        });
+        nextItems = outcome.items;
+        lost = outcome.archived;
+        merged = true;
+      } else if (preferLocal) {
+        const keptById = new Map(publishedItems.map((item) => [itemId(item), item]));
+        lost = lostVisitRecommendationItems(before.items, publishedItems, { includeChanged: true })
+          .map((item) => ({
+            id: itemId(item),
+            reason: keptById.has(itemId(item)) ? 'replaced_unseen' : 'removed_unseen',
+            lost: item,
+            kept: keptById.get(itemId(item)) ?? null,
+          }));
+      } else {
+        fail(409, 'VISIT_RECOMMENDATIONS_REVISION_CONFLICT', {
+          observed: snapshotForClient(before),
+        });
       }
 
-      const updatedAt = !editedAt
-        ? requestNow
-        : revisionMatches && Number.isFinite(beforeEditedMs)
-          ? new Date(Math.max(Date.parse(editedAt), beforeEditedMs)).toISOString()
-          : editedAt;
       const next = {
         dossierId: mutation.dossierId,
         revision: mutation.writeId,
         lastWriteId: mutation.writeId,
-        requestHash: mutation.requestHash,
-        items: publishedItems,
-        updatedAt,
+        requestHash: merged
+          ? hashVisitRecommendationsRequest({ dossierId: mutation.dossierId, items: nextItems })
+          : mutation.requestHash,
+        items: nextItems,
+        updatedAt: requestNow,
       };
 
-      if (before) {
-        await archiveLost({
-          dossierId: mutation.dossierId,
-          archivedAt: requestNow,
-          reason: revisionMatches ? 'removed' : 'older_edit_replaced',
-          items: lostVisitRecommendationItems(before.items, publishedItems, {
-            includeChanged: !revisionMatches,
-          }),
-          lostWriteId: before.lastWriteId,
-          lostEditedAt: before.updatedAt,
-          keptRevision: next.revision,
-          keptEditedAt: next.updatedAt,
-        });
-      }
+      await archiveLost(lost, {
+        dossierId: mutation.dossierId,
+        writeId: mutation.writeId,
+        recordId: before?.recordId ?? null,
+        baseKnown: revisionMatches,
+      });
 
       let outcome;
       try {
@@ -394,9 +489,11 @@ export const createVisitRecommendationsPublisher = ({
           });
         }
         if (matchesAppliedSnapshot(observed, next)) {
+          await remember(next);
           return {
             applied: true,
             replay: true,
+            merged,
             snapshot: snapshotForClient(observed),
           };
         }
@@ -409,9 +506,11 @@ export const createVisitRecommendationsPublisher = ({
       if (outcome?.status === 'applied') {
         const observed = outcome.snapshot ?? await store.read(mutation.dossierId);
         if (matchesAppliedSnapshot(observed, next)) {
+          await remember(next);
           return {
             applied: true,
             replay: Boolean(outcome.replay),
+            merged,
             snapshot: snapshotForClient(observed),
           };
         }
@@ -422,7 +521,8 @@ export const createVisitRecommendationsPublisher = ({
 
       if (outcome?.status === 'revision_changed') {
         const observed = outcome.snapshot ?? await store.read(mutation.dossierId);
-        if (matchesAppliedWrite(observed, mutation)) {
+        if (observed?.lastWriteId === mutation.writeId
+            && (canMerge || matchesAppliedWrite(observed, mutation))) {
           return {
             applied: true,
             replay: true,
@@ -431,9 +531,9 @@ export const createVisitRecommendationsPublisher = ({
         }
         // Another write landed between our read and our swap: decide again
         // against that newer state.
-        if (resolveByEditTime && attempt === 0) continue;
-        fail(resolveByEditTime ? 503 : 409,
-          resolveByEditTime ? 'VISIT_RECOMMENDATIONS_COMPETING_WRITE_RETRY'
+        if (attempts > 1 && attempt === 0) continue;
+        fail(attempts > 1 ? 503 : 409,
+          attempts > 1 ? 'VISIT_RECOMMENDATIONS_COMPETING_WRITE_RETRY'
             : 'VISIT_RECOMMENDATIONS_REVISION_CONFLICT', {
             observed: snapshotForClient(observed),
           });
@@ -443,6 +543,41 @@ export const createVisitRecommendationsPublisher = ({
         observed: snapshotForClient(outcome?.snapshot),
       });
     }
+  };
+};
+
+/**
+ * Remembers, per dossier, the item fingerprints of the latest revisions in
+ * one small JSON file. It holds ids and hashes only, never the content.
+ * `read` and `write` are injected so that the caller owns the storage.
+ */
+export const createVisitRecommendationsRevisionHistory = ({ read, write, keep = 12 }) => {
+  if (typeof read !== 'function' || typeof write !== 'function') {
+    throw new TypeError('read and write are required');
+  }
+  const load = async (dossierId) => {
+    const stored = await read(String(dossierId));
+    return Array.isArray(stored?.revisions) ? stored.revisions : [];
+  };
+  return {
+    async read(dossierId, revision) {
+      const entry = (await load(dossierId)).find((item) => item?.revision === revision);
+      return entry && isPlainObject(entry.fingerprints)
+        ? new Map(Object.entries(entry.fingerprints))
+        : null;
+    },
+    async record(dossierId, revision, items) {
+      if (!revision || !Array.isArray(items)) return;
+      const revisions = await load(dossierId);
+      if (revisions.some((item) => item?.revision === revision)) return;
+      revisions.push({
+        revision,
+        fingerprints: Object.fromEntries(
+          items.map((item) => [itemId(item), visitRecommendationItemFingerprint(item)]),
+        ),
+      });
+      await write(String(dossierId), { revisions: revisions.slice(-keep) });
+    },
   };
 };
 

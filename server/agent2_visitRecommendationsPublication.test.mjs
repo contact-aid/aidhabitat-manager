@@ -5,7 +5,10 @@ import {
   VisitRecommendationsPublicationError,
   createNocodbVisitRecommendationsSnapshotStore,
   createVisitRecommendationsPublisher,
+  createVisitRecommendationsRevisionHistory,
   hashVisitRecommendationsRequest,
+  mergeVisitRecommendationItems,
+  visitRecommendationItemFingerprint,
 } from './visitRecommendationsPublication.mjs';
 
 const revision = '00000000-0000-4000-8000-000000000001';
@@ -259,142 +262,25 @@ test('agent2 two devices from one revision cannot overwrite each other', async (
   assert.equal(store.compareAndSwapCalls, 1);
 });
 
-const writeThree = '00000000-0000-4000-8000-000000000004';
-
-const editTimePublisher = (store, archived, nowIso = '2026-11-26T10:00:00.000Z') =>
-  createVisitRecommendationsPublisher({
+test('local priority republishes a fictitious visit recommendation after a remote edit', async () => {
+  const store = memoryStore(snapshot());
+  const publish = createVisitRecommendationsPublisher({
     store,
-    resolveWikiItem: wikiResolver,
-    now: () => nowIso,
-    resolveByEditTime: true,
-    archive: async (entry) => { archived.push(entry); },
+    preferLocal: true,
+    resolveWikiItem: async () => ({ id: 'wiki-one', title: 'Fixture' }),
   });
-
-test('edit time: a later edit from an older revision wins and the lost items are archived', async () => {
-  const store = memoryStore(snapshot());
-  const archived = [];
-  const publish = editTimePublisher(store, archived);
-  await publish({
-    dossierId: 'dossier-1',
-    envelope: { ...envelope([linkedItem('device-a')], { writeId: writeOne }), editedAt: '2026-11-26T09:00:00.000Z' },
-  });
-  archived.length = 0;
-  // Device B never saw device A's revision but edited later.
-  const second = await publish({
-    dossierId: 'dossier-1',
-    envelope: { ...envelope([linkedItem('device-b')], { writeId: writeTwo }), editedAt: '2026-11-26T09:05:00.000Z' },
-  });
-  assert.equal(second.applied, true);
-  assert.deepEqual(store.current.items.map((item) => item.id), ['device-b']);
-  assert.equal(store.current.updatedAt, '2026-11-26T09:05:00.000Z');
-  assert.equal(archived.length, 1);
-  assert.equal(archived[0].reason, 'older_edit_replaced');
-  assert.deepEqual(archived[0].items.map((item) => item.id), ['device-a']);
-});
-
-test('edit time: an older list arriving late never overwrites a later edit and is archived', async () => {
-  const store = memoryStore(snapshot());
-  const archived = [];
-  const publish = editTimePublisher(store, archived);
-  const full = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'].map((id) => linkedItem(id));
-  await publish({
-    dossierId: 'dossier-1',
-    envelope: { ...envelope(full, { writeId: writeOne }), editedAt: '2026-11-26T09:30:00.000Z' },
-  });
-  archived.length = 0;
-  // A device that stayed on an old copy (only p1) publishes it afterwards.
-  await assert.rejects(
-    publish({
-      dossierId: 'dossier-1',
-      envelope: { ...envelope([linkedItem('p1'), linkedItem('stale-only')], { writeId: writeTwo }), editedAt: '2026-11-26T08:00:00.000Z' },
-    }),
-    (error) => {
-      errorCode('VISIT_RECOMMENDATIONS_SUPERSEDED', 409)(error);
-      assert.deepEqual(error.observed.items.map((item) => item.id), ['p1', 'p2', 'p3', 'p4', 'p5', 'p6']);
-      return true;
-    },
-  );
-  assert.deepEqual(store.current.items.map((item) => item.id), ['p1', 'p2', 'p3', 'p4', 'p5', 'p6']);
-  assert.equal(archived.length, 1);
-  assert.equal(archived[0].reason, 'older_edit_rejected');
-  assert.deepEqual(archived[0].items.map((item) => item.id), ['stale-only']);
-});
-
-test('edit time: a save that overtakes its own pending acknowledgement is applied without archive', async () => {
-  const store = memoryStore(snapshot([]));
-  const archived = [];
-  const publish = editTimePublisher(store, archived);
-  await publish({
-    dossierId: 'dossier-1',
-    envelope: { ...envelope([linkedItem('a')], { writeId: writeOne }), editedAt: '2026-11-26T09:00:00.000Z' },
-  });
-  // Second save was queued before the first acknowledgement: same old base.
-  const result = await publish({
-    dossierId: 'dossier-1',
-    envelope: { ...envelope([linkedItem('a'), linkedItem('b')], { writeId: writeTwo }), editedAt: '2026-11-26T09:00:01.000Z' },
-  });
-  assert.equal(result.applied, true);
-  assert.deepEqual(store.current.items.map((item) => item.id), ['a', 'b']);
-  assert.deepEqual(archived, []);
-});
-
-test('edit time: a device without edit time keeps the strict revision check', async () => {
-  const store = memoryStore(snapshot());
-  const archived = [];
-  const publish = editTimePublisher(store, archived);
   await publish({
     dossierId: 'dossier-1',
     envelope: envelope([linkedItem('device-a')], { writeId: writeOne }),
   });
-  await assert.rejects(
-    publish({
-      dossierId: 'dossier-1',
-      envelope: envelope([linkedItem('device-b')], { writeId: writeTwo }),
-    }),
-    errorCode('VISIT_RECOMMENDATIONS_REVISION_CONFLICT', 409),
-  );
-  assert.deepEqual(store.current.items.map((item) => item.id), ['device-a']);
-});
-
-test('edit time: removing a recommendation archives it before the write', async () => {
-  const store = memoryStore(snapshot([storedItem('keep'), storedItem('gone')]));
-  const archived = [];
-  await editTimePublisher(store, archived)({
+  const second = await publish({
     dossierId: 'dossier-1',
-    envelope: { ...envelope([linkedItem('keep')], { writeId: writeOne }), editedAt: '2026-11-26T09:00:00.000Z' },
+    envelope: envelope([linkedItem('device-b')], { writeId: writeTwo }),
   });
-  assert.equal(archived.length, 1);
-  assert.equal(archived[0].reason, 'removed');
-  assert.deepEqual(archived[0].items.map((item) => item.id), ['gone']);
-});
-
-test('edit time: nothing is written when the archive cannot be stored', async () => {
-  const store = memoryStore(snapshot([storedItem('keep'), storedItem('gone')]));
-  const publish = createVisitRecommendationsPublisher({
-    store,
-    resolveWikiItem: wikiResolver,
-    resolveByEditTime: true,
-    archive: async () => { throw new Error('disk full'); },
-  });
-  await assert.rejects(
-    publish({
-      dossierId: 'dossier-1',
-      envelope: { ...envelope([linkedItem('keep')], { writeId: writeOne }), editedAt: '2026-11-26T09:00:00.000Z' },
-    }),
-    errorCode('VISIT_RECOMMENDATIONS_ARCHIVE_FAILED', 503),
-  );
-  assert.equal(store.compareAndSwapCalls, 0);
-  assert.deepEqual(store.current.items.map((item) => item.id), ['keep', 'gone']);
-});
-
-test('edit time: an edit time ahead of the server clock is clamped to the server time', async () => {
-  const store = memoryStore(snapshot());
-  const archived = [];
-  await editTimePublisher(store, archived, '2026-11-26T10:00:00.000Z')({
-    dossierId: 'dossier-1',
-    envelope: { ...envelope([linkedItem('fast-clock')], { writeId: writeThree, expectedRevision: writeOne }), editedAt: '2027-01-01T00:00:00.000Z' },
-  });
-  assert.equal(store.current.updatedAt, '2026-11-26T10:00:00.000Z');
+  assert.equal(second.applied, true);
+  assert.equal(store.current.revision, writeTwo);
+  assert.equal(store.current.items[0].id, 'device-b');
+  assert.equal(store.compareAndSwapCalls, 2);
 });
 
 test('agent2 duplicate stable item ids reject the replacement', async () => {
@@ -573,4 +459,205 @@ test('agent2 NocoDB read rejects content inconsistent with its stored hash', asy
     store.read('dossier-1'),
     errorCode('VISIT_RECOMMENDATIONS_SNAPSHOT_CORRUPT', 503),
   );
+});
+
+
+// ---------------------------------------------------------------------------
+// Merge of lists edited on two devices, one recommendation at a time.
+// ---------------------------------------------------------------------------
+
+const writeThree = '00000000-0000-4000-8000-000000000004';
+const writeFour = '00000000-0000-4000-8000-000000000005';
+
+const timed = (id, note, updatedAt) => ({ ...linkedItem(id), note, updatedAt });
+
+const memoryHistory = () => {
+  const files = new Map();
+  return createVisitRecommendationsRevisionHistory({
+    read: async (dossierId) => clone(files.get(dossierId) ?? null),
+    write: async (dossierId, payload) => { files.set(dossierId, clone(payload)); },
+  });
+};
+
+const mergingPublisher = (store, { clock, history = memoryHistory(), archived = [], archive } = {}) => ({
+  history,
+  archived,
+  publish: createVisitRecommendationsPublisher({
+    store,
+    resolveWikiItem: async (id) => ({ id, title: `Bibliotheque ${id}`, imageUrl: '', tags: ['Salle de bain'], description: '' }),
+    now: () => clock.now,
+    preferLocal: true,
+    mergeConcurrent: true,
+    history,
+    archive: archive ?? (async (entries, context) => { archived.push(...entries.map((entry) => ({ ...entry, context }))); }),
+  }),
+});
+
+const merging = (items, options) => ({ ...envelope(items, options), merge: true });
+const notes = (store) => Object.fromEntries(store.current.items.map((item) => [item.id, item.note]));
+
+test('merge: an addition on one device and a correction on the other are both kept', async () => {
+  const clock = { now: '2026-12-03T09:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish, archived } = mergingPublisher(store, { clock });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'depart', '2026-12-03T09:00:00.000Z')], { writeId: writeOne, expectedRevision: null }) });
+  clock.now = '2026-12-03T11:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'corrige sur le web', '2026-12-03T11:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  clock.now = '2026-12-03T12:00:00.000Z';
+  const result = await publish({ dossierId: 'dossier-1', envelope: merging([
+    timed('a', 'depart', '2026-12-03T09:00:00.000Z'),
+    timed('b', 'ajoutee hors ligne', '2026-12-03T10:00:00.000Z'),
+  ], { writeId: writeThree, expectedRevision: writeOne }) });
+
+  assert.equal(result.merged, true);
+  assert.deepEqual(notes(store), { a: 'corrige sur le web', b: 'ajoutee hors ligne' });
+  assert.deepEqual(archived, []);
+  assert.equal(store.current.requestHash, hashVisitRecommendationsRequest(store.current));
+});
+
+test('merge: an older offline edit never overwrites a later edit of the same recommendation', async () => {
+  const clock = { now: '2026-12-03T09:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish, archived } = mergingPublisher(store, { clock });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'depart', '2026-12-03T09:00:00.000Z')], { writeId: writeOne, expectedRevision: null }) });
+  clock.now = '2026-12-03T11:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'WEB 11h', '2026-12-03T11:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  clock.now = '2026-12-03T12:00:00.000Z';
+  const first = await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'IPAD 10h', '2026-12-03T10:00:00.000Z')], { writeId: writeThree, expectedRevision: writeOne }) });
+
+  assert.deepEqual(notes(store), { a: 'WEB 11h' });
+  assert.equal(first.snapshot.items[0].note, 'WEB 11h');
+  assert.equal(archived.length, 1);
+  assert.equal(archived[0].reason, 'older_device_edit');
+  assert.equal(archived[0].lost.note, 'IPAD 10h');
+  assert.equal(archived[0].kept.note, 'WEB 11h');
+
+  // The device applied the answer: publishing again from the merged revision
+  // carries the web text and changes nothing.
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'WEB 11h', '2026-12-03T11:00:00.000Z')], { writeId: writeFour, expectedRevision: writeThree }) });
+  assert.deepEqual(notes(store), { a: 'WEB 11h' });
+  assert.equal(archived.length, 1);
+});
+
+test('merge: a later offline edit wins and the replaced text is archived', async () => {
+  const clock = { now: '2026-12-03T09:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish, archived } = mergingPublisher(store, { clock });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'depart', '2026-12-03T09:00:00.000Z')], { writeId: writeOne, expectedRevision: null }) });
+  clock.now = '2026-12-03T14:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'WEB 14h', '2026-12-03T14:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  clock.now = '2026-12-03T16:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'IPAD 15h', '2026-12-03T15:00:00.000Z')], { writeId: writeThree, expectedRevision: writeOne }) });
+
+  assert.deepEqual(notes(store), { a: 'IPAD 15h' });
+  assert.equal(archived.length, 1);
+  assert.equal(archived[0].reason, 'older_server_edit');
+  assert.equal(archived[0].lost.note, 'WEB 14h');
+});
+
+test('merge: a removal applies only when nobody changed the recommendation meanwhile', async () => {
+  const clock = { now: '2026-12-03T09:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish, archived } = mergingPublisher(store, { clock });
+  const start = [timed('a', 'a', '2026-12-03T09:00:00.000Z'), timed('b', 'b', '2026-12-03T09:00:00.000Z'), timed('c', 'c', '2026-12-03T09:00:00.000Z')];
+  await publish({ dossierId: 'dossier-1', envelope: merging(start, { writeId: writeOne, expectedRevision: null }) });
+  clock.now = '2026-12-03T11:00:00.000Z';
+  // Web: corrects b, removes c.
+  await publish({ dossierId: 'dossier-1', envelope: merging([start[0], timed('b', 'b corrige', '2026-12-03T11:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  archived.length = 0;
+  clock.now = '2026-12-03T12:00:00.000Z';
+  // iPad, from the first revision: removes a and b, leaves c untouched.
+  await publish({ dossierId: 'dossier-1', envelope: merging([start[2]], { writeId: writeThree, expectedRevision: writeOne }) });
+
+  // a: removed by the iPad, untouched on the web -> removed, kept in archive.
+  // b: removed by the iPad but corrected on the web -> the correction stays.
+  // c: removed on the web, untouched on the iPad -> stays removed.
+  assert.deepEqual(notes(store), { b: 'b corrige' });
+  assert.deepEqual(archived.map((entry) => [entry.id, entry.reason]), [['a', 'removed']]);
+});
+
+test('merge: a recommendation removed elsewhere reappears when this device changed it', async () => {
+  const clock = { now: '2026-12-03T09:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish } = mergingPublisher(store, { clock });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'a', '2026-12-03T09:00:00.000Z')], { writeId: writeOne, expectedRevision: null }) });
+  await publish({ dossierId: 'dossier-1', envelope: merging([], { writeId: writeTwo, expectedRevision: writeOne }) });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'a complete hors ligne', '2026-12-03T08:30:00.000Z')], { writeId: writeThree, expectedRevision: writeOne }) });
+  assert.deepEqual(notes(store), { a: 'a complete hors ligne' });
+});
+
+test('merge: without a known starting revision nothing is ever removed', async () => {
+  const clock = { now: '2026-12-03T12:00:00.000Z' };
+  const store = memoryStore(snapshot([{ ...storedItem('old'), updatedAt: '2026-12-03T08:00:00.000Z' }, storedItem('web-only')]));
+  const { publish, archived } = mergingPublisher(store, { clock });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('ipad-only', 'x', '2026-12-03T10:00:00.000Z')], {
+    writeId: writeOne, expectedRevision: writeFour }) });
+  assert.deepEqual(store.current.items.map((item) => item.id).sort(), ['ipad-only', 'old', 'web-only']);
+  assert.deepEqual(archived, []);
+});
+
+test('merge: an edit time ahead of the server clock cannot beat a real later edit', () => {
+  const server = [timed('a', 'serveur', '2026-12-03T11:59:00.000Z')];
+  const incoming = [timed('a', 'horloge en avance', '2026-12-03T18:00:00.000Z')];
+  const tie = mergeVisitRecommendationItems({ server: [timed('a', 'serveur', '2026-12-03T12:00:00.000Z')], incoming, now: '2026-12-03T12:00:00.000Z' });
+  assert.equal(tie.items[0].note, 'serveur');
+  const later = mergeVisitRecommendationItems({ server, incoming, now: '2026-12-03T12:00:00.000Z' });
+  assert.equal(later.items[0].note, 'horloge en avance');
+  assert.equal(later.archived[0].lost.note, 'serveur');
+});
+
+test('merge: a build that does not merge still replaces the list, and what it had not seen is archived', async () => {
+  const clock = { now: '2026-12-03T12:00:00.000Z' };
+  const store = memoryStore(snapshot([storedItem('old'), storedItem('web-only')]));
+  const { publish, archived } = mergingPublisher(store, { clock });
+  const result = await publish({ dossierId: 'dossier-1', envelope: envelope([{ ...linkedItem('old'), note: 'ancienne app' }], {
+    writeId: writeOne, expectedRevision: writeFour }) });
+  assert.equal(Boolean(result.merged), false);
+  assert.deepEqual(notes(store), { old: 'ancienne app' });
+  assert.deepEqual(archived.map((entry) => [entry.id, entry.reason]).sort(),
+    [['old', 'replaced_unseen'], ['web-only', 'removed_unseen']]);
+  assert.equal(archived[0].context.baseKnown, false);
+});
+
+test('merge: nothing is written when the archive cannot be stored', async () => {
+  const clock = { now: '2026-12-03T12:00:00.000Z' };
+  const store = memoryStore(snapshot([{ ...storedItem('a'), note: 'serveur', updatedAt: '2026-12-03T11:00:00.000Z' }]));
+  const { publish } = mergingPublisher(store, { clock, archive: async () => { throw new Error('archive down'); } });
+  await assert.rejects(
+    publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'ipad', '2026-12-03T10:00:00.000Z')], { writeId: writeOne, expectedRevision: writeFour }) }),
+    errorCode('VISIT_RECOMMENDATIONS_ARCHIVE_FAILED', 503),
+  );
+  assert.equal(store.current.items[0].note, 'serveur');
+  assert.equal(store.compareAndSwapCalls, 0);
+});
+
+test('merge: replaying a merged write returns the merged list without writing again', async () => {
+  const clock = { now: '2026-12-03T12:00:00.000Z' };
+  const store = memoryStore(snapshot([storedItem('web-only')]));
+  const { publish } = mergingPublisher(store, { clock });
+  const request = { dossierId: 'dossier-1', envelope: merging([timed('ipad-only', 'x', '2026-12-03T10:00:00.000Z')], { writeId: writeOne, expectedRevision: writeFour }) };
+  await publish(request);
+  const calls = store.compareAndSwapCalls;
+  const replay = await publish(request);
+  assert.equal(replay.replay, true);
+  assert.deepEqual(replay.snapshot.items.map((item) => item.id).sort(), ['ipad-only', 'web-only']);
+  assert.equal(store.compareAndSwapCalls, calls);
+});
+
+test('merge: the revision history keeps fingerprints only, for the latest revisions', async () => {
+  const files = new Map();
+  const history = createVisitRecommendationsRevisionHistory({
+    read: async (id) => clone(files.get(id) ?? null),
+    write: async (id, payload) => { files.set(id, clone(payload)); },
+    keep: 2,
+  });
+  await history.record('dossier-1', writeOne, [linkedItem('a')]);
+  await history.record('dossier-1', writeTwo, [linkedItem('a'), linkedItem('b')]);
+  await history.record('dossier-1', writeThree, []);
+  assert.equal(await history.read('dossier-1', writeOne), null);
+  assert.deepEqual([...(await history.read('dossier-1', writeTwo))], [
+    ['a', visitRecommendationItemFingerprint(linkedItem('a'))],
+    ['b', visitRecommendationItemFingerprint(linkedItem('b'))],
+  ]);
+  assert.equal(JSON.stringify([...files.values()]).includes('Note a'), false);
 });
