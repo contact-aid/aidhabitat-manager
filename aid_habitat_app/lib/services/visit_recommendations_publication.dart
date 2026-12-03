@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 const int visitRecommendationsProtocolVersion = 1;
@@ -181,7 +182,6 @@ List<Map<String, dynamic>> mergePublishedRecommendationsWithLocalDrafts({
   ];
 }
 
-
 String _itemId(Map<String, dynamic> item) =>
     (item['id']?.toString() ?? '').trim();
 
@@ -243,4 +243,61 @@ List<Map<String, dynamic>> applyMergedVisitRecommendations({
     result.add(remote);
   }
   return result;
+}
+
+/// Remembers, per dossier, the last list the server merged, until the open
+/// screen has reloaded it.
+///
+/// A screen keeps its own copy of the list in memory. After a merge that
+/// copy is stale: saving it as it is would put back the text another device
+/// corrected, or drop what another device added. Until the screen reloads,
+/// every save is first rebased on the merged answer ([rebase]); [changes]
+/// tells the screen to reload, and the screen calls [clear] once it shows
+/// the merged list.
+class VisitRecommendationsMergeTracker {
+  VisitRecommendationsMergeTracker._();
+
+  static final VisitRecommendationsMergeTracker instance =
+      VisitRecommendationsMergeTracker._();
+
+  final _pending =
+      <
+        String,
+        ({List<Map<String, dynamic>> sent, List<Map<String, dynamic>> returned})
+      >{};
+  final _changes = StreamController<String>.broadcast();
+
+  /// Emits the local dossier id whose list was just merged by the server.
+  Stream<String> get changes => _changes.stream;
+
+  void record({
+    required String dossierId,
+    required List<Map<String, dynamic>> sent,
+    required List<Map<String, dynamic>> returned,
+  }) {
+    _pending[dossierId] = (
+      sent: _cloneItems(sent),
+      returned: _cloneItems(returned),
+    );
+    _changes.add(dossierId);
+  }
+
+  /// [items] as they must be saved: unchanged when no merge is pending.
+  List<Map<String, dynamic>> rebase(
+    String dossierId,
+    List<Map<String, dynamic>> items,
+  ) {
+    final pending = _pending[dossierId];
+    if (pending == null) return items;
+    return applyMergedVisitRecommendations(
+      sent: pending.sent,
+      returned: pending.returned,
+      local: items,
+    );
+  }
+
+  void clear(String dossierId) => _pending.remove(dossierId);
+
+  /// Test hook.
+  void reset() => _pending.clear();
 }

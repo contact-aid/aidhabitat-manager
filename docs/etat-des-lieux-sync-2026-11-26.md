@@ -254,3 +254,12 @@ Branche `claude/sync-base-consolidee`, demande de fusion #137. **Non déployé.*
 - **Ordre de mise en service :** (1) API avec l'interrupteur éteint, (2) nouvelle version iPad et web, (3) allumer l'interrupteur, (4) rejouer sur le staging : ajout hors ligne sur l'iPad pendant une correction sur le web.
 - **Tests :** 640 serveur sur 640 (11 nouveaux scénarios de fusion), contrats 12, parcours critiques 20 sur 20, 1 076 tests de services de l'app. Pas encore essayé sur un vrai iPad ni sur le staging.
 - **Limites connues :** l'écran « Valeurs archivées » affiche ces entrées mais ne sait pas encore les restaurer d'un clic. L'heure d'une préconisation est celle de l'appareil, plafonnée à l'heure du serveur.
+
+### Essai sur le staging (04/12/2026)
+
+- API du staging (`aidhabitat-api-staging2`) sur l'image `reco-merge-903f697…`, `AIDHABITAT_RECOMMENDATIONS_MERGE=1` et archive allumés. Production inchangée.
+- App de test sur un iPad simulé, branchée sur le staging. Dossier utilisé : « TEST-MPAERGO Denis » (`crm:48`), auquel on a donné une date de visite (01/12) et le statut « En cours » pour qu'il apparaisse dans l'app. Le « web » est joué par un script qui écrit une nouvelle version de la liste dans la base de staging.
+- Résultat, deux fois de suite : le web corrige la note de la préconisation 1 pendant que l'iPad, resté sur l'ancienne version, en ajoute une autre. Le serveur garde la correction du web et l'ajout de l'iPad ; rien dans l'archive, puisque rien n'est perdu.
+- **Défaut trouvé pendant l'essai :** après la fusion, l'écran des préconisations gardait en mémoire la liste qu'il avait envoyée. Une saisie faite ensuite depuis cet écran aurait remis l'ancienne note. Corrigé : l'écran se recharge dès que le serveur renvoie une liste fusionnée, et tant qu'il ne l'a pas fait, chaque enregistrement est recalé sur cette liste. Vérifié sur le simulateur : la correction du web apparaît sans quitter l'écran.
+- Non essayé : la même préconisation modifiée des deux côtés (passage par l'archive) sur le staging, le vrai mode avion sur un iPad, et un second appareil réel à la place du script.
+- Le mot de passe Admin du staging a été remplacé le 04/12 (voir `tmp/staging-credentials.txt`, non versionné).

@@ -780,7 +780,8 @@ class SyncRepository {
     final out = <Map<String, Object?>>[];
     for (var i = 0; i < rows.length; i++) {
       final row = rows[i];
-      final upload = row['entity_type'] == 'document' &&
+      final upload =
+          row['entity_type'] == 'document' &&
               row['operation_type'] == 'update_metadata'
           ? lastUpload['${row['entity_local_id']}']
           : null;
@@ -1571,6 +1572,15 @@ class SyncRepository {
         whereArgs: [dossierId],
       );
     });
+    if (mergedItems != null && sentItems != null) {
+      // The open screen still holds the list it sent: its next save is
+      // rebased on the merged answer, and it is told to reload.
+      VisitRecommendationsMergeTracker.instance.record(
+        dossierId: dossierId,
+        sent: sentItems,
+        returned: mergedItems,
+      );
+    }
   }
 
   /// After a successful remote creation, store the remote IDs in the local

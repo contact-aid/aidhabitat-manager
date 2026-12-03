@@ -14,6 +14,7 @@ import '../../components/confirmation_dialog.dart';
 import '../../components/dashed_border_painter.dart';
 import '../../components/form_widgets.dart';
 import '../../components/soft_transitions.dart';
+import '../../services/visit_recommendations_publication.dart';
 
 @visibleForTesting
 int recommendationGridColumns(double width, {required bool isWeb}) {
@@ -90,6 +91,7 @@ class _RecommendationsTabState extends State<RecommendationsTab>
   int _saveGeneration = 0;
   int _loadGeneration = 0;
   Future<void>? _saveInFlight;
+  StreamSubscription<String>? _mergeSubscription;
   late final WikiRepository _wikiRepo =
       widget.wikiRepository ?? WikiRepository();
   String? _activeRecommendationDragId;
@@ -112,6 +114,11 @@ class _RecommendationsTabState extends State<RecommendationsTab>
   void initState() {
     super.initState();
     widget.controller?._attach(_flushPendingSave);
+    // The server may answer a publication with a list merged with another
+    // device's edits: reload so the screen never keeps the list it sent.
+    _mergeSubscription = VisitRecommendationsMergeTracker.instance.changes
+        .where((dossierId) => dossierId == widget.dossier.id)
+        .listen((_) => _load());
     _load();
     // Refactor 2026-05-12 : suppression du polling 2 s. Recommandations
     // chargées au mount. Modifs distantes visibles au prochain
@@ -134,6 +141,7 @@ class _RecommendationsTabState extends State<RecommendationsTab>
   @override
   void dispose() {
     widget.controller?._detach(_flushPendingSave);
+    _mergeSubscription?.cancel();
     _saveDebounce?.cancel();
     // Reuse the serial drain. A direct save here can race with an older
     // in-flight write and leave the older recommendation list in SQLite.
@@ -158,6 +166,8 @@ class _RecommendationsTabState extends State<RecommendationsTab>
     final localItems = await widget.repository.fetchVisitRecommendations(
       widget.dossier.id,
     );
+    // The list read here already contains any merged answer.
+    VisitRecommendationsMergeTracker.instance.clear(widget.dossier.id);
     final localWiki = await _wikiRepo.fetchAllItems().catchError((_) {
       return <WikiItem>[];
     });
