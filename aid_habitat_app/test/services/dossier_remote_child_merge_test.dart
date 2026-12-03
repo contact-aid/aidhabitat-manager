@@ -8,6 +8,7 @@ import 'package:aid_habitat_app/services/dossier_repository.dart';
 import 'package:aid_habitat_app/services/local_database.dart';
 import 'package:aid_habitat_app/services/offline_vault.dart';
 import 'package:aid_habitat_app/services/server_clock.dart';
+import 'package:aid_habitat_app/services/visit_recommendations_publication.dart';
 import 'package:aid_habitat_app/services/sync_repository.dart';
 
 void main() {
@@ -409,6 +410,17 @@ void main() {
           .toList();
       expect(items, ['a:corrigée sur le web', 'w:web']);
       expect(row['remote_revision'], '33333333-3333-4333-8333-333333333333');
+      // The screen that sent `a` unchanged has not reloaded yet: its next
+      // save must not put the old text back nor drop the web addition.
+      final rebased = VisitRecommendationsMergeTracker.instance.rebase(
+        'dossier-1',
+        [reco('a', 'a'), reco('n', 'ajoutée ensuite')],
+      );
+      expect(
+        rebased.map((item) => '${item['id']}:${item['note']}').toList(),
+        ['a:corrigée sur le web', 'n:ajoutée ensuite', 'w:web'],
+      );
+      VisitRecommendationsMergeTracker.instance.reset();
     },
   );
 

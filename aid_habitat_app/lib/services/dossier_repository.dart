@@ -4231,7 +4231,12 @@ class DossierRepository {
     // wiki liée) → une préconisation "vide" en cours de saisie n'est pas
     // perdue si l'app redémarre avant que l'utilisateur ait choisi
     // l'item bibliothèque.
-    final itemsJson = items.map((e) => e.toJson()).toList();
+    // A screen that has not reloaded since the server merged this list
+    // still holds the old one: its save is rebased on the merged answer.
+    final itemsJson = VisitRecommendationsMergeTracker.instance.rebase(
+      dossierId,
+      items.map((e) => e.toJson()).toList(),
+    );
     final newItemsJsonString = jsonEncode(itemsJson);
 
     // Optimisation 2026-05-13 : diff avec la liste existante. Si le

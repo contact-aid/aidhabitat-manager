@@ -103,4 +103,38 @@ void main() {
       );
     });
   });
+
+  group('VisitRecommendationsMergeTracker', () {
+    final tracker = VisitRecommendationsMergeTracker.instance;
+    tearDown(tracker.reset);
+
+    test('leaves a save untouched when no merge is pending', () {
+      final items = [item('a', 'a')];
+      expect(tracker.rebase('dossier-1', items), same(items));
+    });
+
+    test('rebases every save of a stale screen until it has reloaded', () async {
+      final announced = tracker.changes.first;
+      tracker.record(
+        dossierId: 'dossier-1',
+        sent: [item('a', 'a')],
+        returned: [item('a', 'web'), item('w', 'ajout web')],
+      );
+      expect(await announced, 'dossier-1');
+
+      final stale = [item('a', 'a')];
+      expect(notes(tracker.rebase('dossier-1', stale)), {
+        'a': 'web',
+        'w': 'ajout web',
+      });
+      // Another dossier is never affected.
+      expect(tracker.rebase('dossier-2', stale), same(stale));
+
+      // Once the screen shows the merged list, removing the web addition
+      // is a real removal again.
+      tracker.clear('dossier-1');
+      final reloaded = [item('a', 'web')];
+      expect(tracker.rebase('dossier-1', reloaded), same(reloaded));
+    });
+  });
 }

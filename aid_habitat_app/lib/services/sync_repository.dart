@@ -1528,6 +1528,15 @@ class SyncRepository {
         whereArgs: [dossierId],
       );
     });
+    if (mergedItems != null && sentItems != null) {
+      // The open screen still holds the list it sent: its next save is
+      // rebased on the merged answer, and it is told to reload.
+      VisitRecommendationsMergeTracker.instance.record(
+        dossierId: dossierId,
+        sent: sentItems,
+        returned: mergedItems,
+      );
+    }
   }
 
   /// After a successful remote creation, store the remote IDs in the local
