@@ -3,8 +3,12 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:aid_habitat_app/models/types.dart';
 import 'package:aid_habitat_app/services/dossier_repository.dart';
 import 'package:aid_habitat_app/services/local_database.dart';
+import 'package:aid_habitat_app/services/offline_vault.dart';
+import 'package:aid_habitat_app/services/server_clock.dart';
+import 'package:aid_habitat_app/services/sync_repository.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -21,6 +25,7 @@ void main() {
   });
 
   tearDown(() async {
+    ServerClock.instance.reset();
     await db.close();
   });
 
@@ -269,8 +274,129 @@ void main() {
         if (localWins) {
           final payload = jsonDecode(op['payload_json'] as String) as Map;
           expect(payload['envelope']['expectedRevision'], revision);
+          // A publication queued before edit times existed now carries the
+          // real edit time of the local list.
+          expect(payload['envelope']['editedAt'], localAt);
         }
       },
     );
   }
+
+  test(
+    'une préconisation liée à une fiche bibliothèque pas encore synchronisée survit au pull',
+    () async {
+      await db.insert('visit_recommendations', {
+        'local_id': 'reco-local',
+        'dossier_local_id': 'dossier-1',
+        'items_json': jsonEncode([
+          {'id': 'published-1', 'wikiItemId': 'wiki-1'},
+          {'id': 'new-library', 'wikiItemId': 'local_draft_42'},
+        ]),
+        'updated_at': '2026-11-26T09:00:00.000Z',
+        'sync_state': 'pendingSync',
+      });
+
+      final merged = await repository.mergeRemoteVisitRecommendationsPayload(
+        'dossier-1',
+        [
+          {'id': 'published-1', 'wikiItemId': 'wiki-1'},
+        ],
+        remoteUpdatedAt: '2026-11-26T09:30:00.000Z',
+      );
+
+      expect(merged, isTrue);
+      final row = (await db.query('visit_recommendations')).single;
+      final items = jsonDecode(row['items_json']! as String) as List<dynamic>;
+      expect(items.map((item) => item['id']), ['published-1', 'new-library']);
+      expect(row['sync_state'], 'pendingSync');
+      // The local copy takes the remote edit time, not the time of the pull.
+      expect(row['updated_at'], '2026-11-26T09:30:00.000Z');
+    },
+  );
+
+  test(
+    "l'enregistrement envoie la vraie heure de modification sur l'horloge du serveur",
+    () async {
+      final before = DateTime.now();
+      ServerClock.instance.recordSample(
+        serverTimeIso: before
+            .toUtc()
+            .add(const Duration(minutes: 3))
+            .toIso8601String(),
+        requestStartedAt: before,
+        responseReceivedAt: before,
+      );
+      await db.insert('visit_recommendations', {
+        'local_id': 'reco-local',
+        'dossier_local_id': 'dossier-1',
+        'items_json': jsonEncode([
+          {'id': 'published-1', 'wikiItemId': 'wiki-1'},
+        ]),
+        'updated_at': '2026-11-26T09:00:00.000Z',
+        'sync_state': 'synced',
+      });
+
+      await repository.saveVisitRecommendations('dossier-1', const [
+        VisitRecommendationItem(id: 'published-1', wikiItemId: 'wiki-1'),
+        VisitRecommendationItem(id: 'published-2', wikiItemId: 'wiki-2'),
+      ]);
+
+      final row = (await db.query('visit_recommendations')).single;
+      final op = (await db.query('sync_operations')).single;
+      final payload =
+          jsonDecode(
+                await OfflineVault.instance.openString(
+                  op['payload_json']! as String,
+                ),
+              )
+              as Map<String, dynamic>;
+      final editedAt = payload['envelope']['editedAt'] as String;
+      expect(editedAt, row['updated_at']);
+      final skew = DateTime.parse(
+        editedAt,
+      ).difference(before.toUtc().add(const Duration(minutes: 3)));
+      expect(skew.inSeconds.abs(), lessThan(5));
+    },
+  );
+
+  test("l'accusé de réception ne rajeunit pas l'heure de modification", () async {
+    await db.insert('visit_recommendations', {
+      'local_id': 'reco-local',
+      'dossier_local_id': 'dossier-1',
+      'items_json': '[]',
+      'updated_at': '2026-11-26T09:00:00.000Z',
+      'sync_state': 'pendingSync',
+    });
+    await SyncRepository(
+      database: LocalDatabase.forTesting(db),
+    ).storeVisitRecommendationsRemoteRevision(
+      dossierId: 'dossier-1',
+      revision: '33333333-3333-4333-8333-333333333333',
+    );
+    final row = (await db.query('visit_recommendations')).single;
+    expect(row['updated_at'], '2026-11-26T09:00:00.000Z');
+    expect(row['remote_revision'], '33333333-3333-4333-8333-333333333333');
+  });
+
+  group('ServerClock', () {
+    test("mesure l'écart avec le serveur au milieu de l'aller-retour", () {
+      final start = DateTime.utc(2026, 11, 26, 10);
+      ServerClock.instance.recordSample(
+        serverTimeIso: '2026-11-26T10:02:00.500Z',
+        requestStartedAt: start,
+        responseReceivedAt: start.add(const Duration(seconds: 1)),
+      );
+      expect(ServerClock.instance.offset, const Duration(minutes: 2));
+    });
+
+    test('ignore une réponse trop lente pour être précise', () {
+      final start = DateTime.utc(2026, 11, 26, 10);
+      ServerClock.instance.recordSample(
+        serverTimeIso: '2026-11-26T11:00:00.000Z',
+        requestStartedAt: start,
+        responseReceivedAt: start.add(const Duration(seconds: 30)),
+      );
+      expect(ServerClock.instance.offset, Duration.zero);
+    });
+  });
 }

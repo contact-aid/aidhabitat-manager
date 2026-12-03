@@ -136,6 +136,7 @@ const DOCUMENT_STORE_URL = dataFileUrl('documents-store.json');
 const NOTE_PAGES_STORE_URL = dataFileUrl('note-pages-store.json');
 const RETIREMENT_FUNDS_STORE_URL = dataFileUrl('retirement-funds.json');
 const VISIT_RECOMMENDATIONS_STORE_URL = dataFileUrl('visit-recommendations.json');
+const VISIT_RECOMMENDATIONS_ARCHIVE_URL = dataFileUrl('visit-recommendations-archive.jsonl');
 const VISIT_RECOMMENDATIONS_TABLE_NAME = process.env.NOCODB_VISIT_RECOMMENDATIONS_TABLE_NAME || 'mobile_visit_recommendations';
 const VISIT_RECOMMENDATIONS_SNAPSHOT_TABLE_NAME = process.env.NOCODB_VISIT_RECOMMENDATIONS_SNAPSHOT_TABLE_NAME
   || 'mobile_visit_recommendation_snapshots';
@@ -1645,6 +1646,33 @@ const readVisitRecommendationsStore = async () => {
     version: 1,
     dossiers: store.dossiers && typeof store.dossiers === 'object' ? store.dossiers : {},
   };
+};
+
+// Append-only archive of recommendations that a later edit made disappear.
+// One JSON object per line, written before the snapshot is replaced: a value
+// that loses a sync decision is kept here, never destroyed.
+const appendVisitRecommendationsArchive = async (entry) => {
+  await fs.mkdir(fileURLToPath(new URL('.', VISIT_RECOMMENDATIONS_ARCHIVE_URL)), { recursive: true });
+  await fs.appendFile(VISIT_RECOMMENDATIONS_ARCHIVE_URL, `${JSON.stringify(entry)}\n`, 'utf8');
+};
+
+const readVisitRecommendationsArchive = async (dossierId) => {
+  let raw = '';
+  try {
+    raw = await fs.readFile(VISIT_RECOMMENDATIONS_ARCHIVE_URL, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  }
+  return raw.split('\n').flatMap((line) => {
+    if (!line.trim()) return [];
+    try {
+      const entry = JSON.parse(line);
+      return entry?.dossierId === dossierId ? [entry] : [];
+    } catch {
+      return [];
+    }
+  });
 };
 
 const writeVisitRecommendationsStore = async (store) => {
@@ -9542,6 +9570,7 @@ app.get('/api/visit-recommendations/:dossierId', requireAuth, async (req, res, n
         revision: snapshot?.revision ?? null,
         snapshotExists: snapshot != null,
         updatedAt: snapshot?.updatedAt ?? null,
+        serverTime: new Date().toISOString(),
       },
     });
   } catch (error) {
@@ -9562,7 +9591,9 @@ app.put('/api/visit-recommendations/:dossierId', requireAuth, async (req, res, n
     const dossierId = field(dossierRecord, 'uuid_source');
     const result = await createVisitRecommendationsPublisher({
       store: await getVisitRecommendationsSnapshotStore(),
-      preferLocal: true,
+      // The real edit time wins, not the arrival order; the loser is archived.
+      resolveByEditTime: true,
+      archive: appendVisitRecommendationsArchive,
       resolveWikiItem: async (wikiItemId) => resolveRecommendationWikiItem(
         { wikiItemId },
         wikiLookup,
@@ -9575,6 +9606,7 @@ app.put('/api/visit-recommendations/:dossierId', requireAuth, async (req, res, n
       data: {
         ...result.snapshot,
         replay: result.replay,
+        serverTime: new Date().toISOString(),
       },
     });
   } catch (error) {
@@ -9582,11 +9614,30 @@ app.put('/api/visit-recommendations/:dossierId', requireAuth, async (req, res, n
       res.status(error.status).json({
         success: false,
         error: error.code,
+        serverTime: new Date().toISOString(),
         ...(error.observed ? { conflict: error.status === 409, remoteData: error.observed } : {}),
         ...(error.details ? { details: error.details } : {}),
       });
       return;
     }
+    next(error);
+  }
+});
+
+app.get('/api/visit-recommendations/:dossierId/archive', requireAuth, async (req, res, next) => {
+  try {
+    const dossierRecord = await ensureDossierRecord(req.params.dossierId);
+    if (!canAccessDossierRecord(req.appUser, dossierRecord)) {
+      res.status(403).json({ success: false, error: 'Accès interdit à ce dossier' });
+      return;
+    }
+    const dossierId = field(dossierRecord, 'uuid_source');
+    res.json({
+      success: true,
+      error: null,
+      data: { entries: await readVisitRecommendationsArchive(String(dossierId)) },
+    });
+  } catch (error) {
     next(error);
   }
 });

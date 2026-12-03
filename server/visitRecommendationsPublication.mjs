@@ -153,6 +153,10 @@ export const validateVisitRecommendationsEnvelope = ({ dossierId, envelope }) =>
     writeId,
     expectedRevision,
     items,
+    // Edit time of the list on the device, already corrected by the device
+    // with its measured offset to the server clock. Not part of the hash: a
+    // replay of the same content keeps its identity.
+    editedAt: envelope.editedAt ?? null,
     requestHash: hashVisitRecommendationsRequest({
       dossierId: normalizedDossierId,
       items,
@@ -206,6 +210,44 @@ const normalizePublishedItems = async (items, resolveWikiItem) => {
   }));
 };
 
+/**
+ * Normalizes the device edit time. A time ahead of the server clock is
+ * clamped to the server time: a fast device clock must never make a list win
+ * every future comparison.
+ */
+const parseEditedAt = (value, nowIso) => {
+  if (value == null || value === '') return null;
+  const editedMs = Date.parse(stringValue(value));
+  if (!Number.isFinite(editedMs)) {
+    fail(400, 'VISIT_RECOMMENDATIONS_EDITED_AT_INVALID');
+  }
+  const nowMs = Date.parse(nowIso);
+  return new Date(Number.isFinite(nowMs) ? Math.min(editedMs, nowMs) : editedMs)
+    .toISOString();
+};
+
+const itemContentKey = (item) => JSON.stringify(canonicalize({
+  id: stringValue(item?.id).trim(),
+  wikiItemId: stringValue(item?.wikiItemId).trim(),
+  customTitle: stringValue(item?.customTitle).trim(),
+  note: stringValue(item?.note),
+}));
+
+/**
+ * Items of [loser] that would no longer exist after [winner] is kept: absent
+ * ids always, and also changed content when the two lists are concurrent.
+ */
+export const lostVisitRecommendationItems = (loser, winner, { includeChanged = false } = {}) => {
+  const winnerById = new Map(
+    (Array.isArray(winner) ? winner : []).map((item) => [stringValue(item?.id).trim(), item]),
+  );
+  return (Array.isArray(loser) ? loser : []).filter((item) => {
+    const match = winnerById.get(stringValue(item?.id).trim());
+    if (!match) return true;
+    return includeChanged && itemContentKey(match) !== itemContentKey(item);
+  });
+};
+
 const requireStore = (store) => {
   if (!store || typeof store.read !== 'function' || typeof store.compareAndSwap !== 'function') {
     throw new TypeError('A snapshot store with read and compareAndSwap is required');
@@ -218,17 +260,37 @@ const requireStore = (store) => {
  * compareAndSwap must atomically replace one row when its revision matches,
  * or atomically create it when expectedRevision is null. It must never emulate
  * this contract with a delete/create loop.
+ *
+ * With [resolveByEditTime], a list built from an older revision is not
+ * rejected outright: the real edit time of the list (sent by the device as
+ * `editedAt`) decides. The later edit wins, never the later arrival. Every
+ * item that the winning list would make disappear is first handed to
+ * [archive]; if archiving fails nothing is written. Devices that do not send
+ * an edit time keep the strict revision check.
  */
 export const createVisitRecommendationsPublisher = ({
   store,
   resolveWikiItem,
   now = () => new Date().toISOString(),
-  preferLocal = false,
+  resolveByEditTime = false,
+  archive = null,
 }) => {
   requireStore(store);
   if (typeof resolveWikiItem !== 'function') {
     throw new TypeError('An authoritative wiki resolver is required');
   }
+  if (archive != null && typeof archive !== 'function') {
+    throw new TypeError('archive must be a function');
+  }
+
+  const archiveLost = async (entry) => {
+    if (!archive || entry.items.length === 0) return;
+    try {
+      await archive(cloneJson(entry));
+    } catch (cause) {
+      fail(503, 'VISIT_RECOMMENDATIONS_ARCHIVE_FAILED', { cause });
+    }
+  };
 
   return async ({ dossierId, envelope }) => {
     const mutation = validateVisitRecommendationsEnvelope({ dossierId, envelope });
@@ -236,7 +298,11 @@ export const createVisitRecommendationsPublisher = ({
       mutation.items,
       resolveWikiItem,
     );
-    for (let attempt = 0; attempt < (preferLocal ? 2 : 1); attempt++) {
+    for (let attempt = 0; attempt < (resolveByEditTime ? 2 : 1); attempt++) {
+      const requestNow = now();
+      const editedAt = resolveByEditTime
+        ? parseEditedAt(mutation.editedAt, requestNow)
+        : null;
       const before = await store.read(mutation.dossierId);
 
       if (before?.lastWriteId === mutation.writeId) {
@@ -253,26 +319,69 @@ export const createVisitRecommendationsPublisher = ({
       }
 
       const currentRevision = before?.revision ?? null;
-      if (!preferLocal && currentRevision !== mutation.expectedRevision) {
-        fail(409, 'VISIT_RECOMMENDATIONS_REVISION_CONFLICT', {
-          observed: snapshotForClient(before),
-        });
+      const revisionMatches = currentRevision === mutation.expectedRevision;
+      const beforeEditedMs = Date.parse(stringValue(before?.updatedAt));
+      if (!revisionMatches) {
+        if (!editedAt || before == null) {
+          fail(409, 'VISIT_RECOMMENDATIONS_REVISION_CONFLICT', {
+            observed: snapshotForClient(before),
+          });
+        }
+        if (Number.isFinite(beforeEditedMs) && Date.parse(editedAt) <= beforeEditedMs) {
+          // The stored list was edited later: it stays, the incoming one is
+          // archived so that nothing typed on this device is destroyed.
+          await archiveLost({
+            dossierId: mutation.dossierId,
+            archivedAt: requestNow,
+            reason: 'older_edit_rejected',
+            items: lostVisitRecommendationItems(publishedItems, before.items, {
+              includeChanged: true,
+            }),
+            lostWriteId: mutation.writeId,
+            lostEditedAt: editedAt,
+            keptRevision: before.revision,
+            keptEditedAt: before.updatedAt,
+          });
+          fail(409, 'VISIT_RECOMMENDATIONS_SUPERSEDED', {
+            observed: snapshotForClient(before),
+          });
+        }
       }
 
+      const updatedAt = !editedAt
+        ? requestNow
+        : revisionMatches && Number.isFinite(beforeEditedMs)
+          ? new Date(Math.max(Date.parse(editedAt), beforeEditedMs)).toISOString()
+          : editedAt;
       const next = {
         dossierId: mutation.dossierId,
         revision: mutation.writeId,
         lastWriteId: mutation.writeId,
         requestHash: mutation.requestHash,
         items: publishedItems,
-        updatedAt: now(),
+        updatedAt,
       };
+
+      if (before) {
+        await archiveLost({
+          dossierId: mutation.dossierId,
+          archivedAt: requestNow,
+          reason: revisionMatches ? 'removed' : 'older_edit_replaced',
+          items: lostVisitRecommendationItems(before.items, publishedItems, {
+            includeChanged: !revisionMatches,
+          }),
+          lostWriteId: before.lastWriteId,
+          lostEditedAt: before.updatedAt,
+          keptRevision: next.revision,
+          keptEditedAt: next.updatedAt,
+        });
+      }
 
       let outcome;
       try {
         outcome = await store.compareAndSwap({
           dossierId: mutation.dossierId,
-          expectedRevision: preferLocal ? currentRevision : mutation.expectedRevision,
+          expectedRevision: currentRevision,
           next: cloneJson(next),
         });
       } catch (cause) {
@@ -320,9 +429,11 @@ export const createVisitRecommendationsPublisher = ({
             snapshot: snapshotForClient(observed),
           };
         }
-        if (preferLocal && attempt === 0) continue;
-        fail(preferLocal ? 503 : 409,
-          preferLocal ? 'VISIT_RECOMMENDATIONS_COMPETING_WRITE_RETRY'
+        // Another write landed between our read and our swap: decide again
+        // against that newer state.
+        if (resolveByEditTime && attempt === 0) continue;
+        fail(resolveByEditTime ? 503 : 409,
+          resolveByEditTime ? 'VISIT_RECOMMENDATIONS_COMPETING_WRITE_RETRY'
             : 'VISIT_RECOMMENDATIONS_REVISION_CONFLICT', {
             observed: snapshotForClient(observed),
           });

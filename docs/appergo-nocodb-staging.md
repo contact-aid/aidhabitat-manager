@@ -1,13 +1,38 @@
 # App Ergo Staging NocoDB
 
-Base staging dédiée à App'Ergo :
+## État au 2026-11-26
+
+L'ancienne base `p7jzofcton1tabh` n'existait plus. Une nouvelle base a été
+recréée par duplication NocoDB de la production **sans données** :
 
 - Nom NocoDB : `App Ergo Staging`
-- Base ID : `p7jzofcton1tabh`
+- Base ID : `pxbqakyll77f2ly` (même NocoDB que la prod, `apps/nocodb`)
 - Base production à ne pas toucher : `pskgbjythubfzv9` (`Application Ergo`)
-- Ne pas utiliser : `nocodb_test` / `apps-nocodb-test`, réservé au CRM interne
+- 30 tables, relations, lookups et formules identiques à la prod. Écarts :
+  pas de colonnes système `nc_created_by` / `nc_updated_by`, et noms SQL des
+  clés étrangères en majuscule initiale (`Etablissements_id`). Les titres sont
+  identiques, donc l'API (REST par titre) n'est pas concernée.
+- Aucune donnée de bénéficiaire. Tables de référence copiées depuis la prod
+  avec leurs `Id` d'origine : Epci, Communes, Caisses_de_retraite(_complementaires),
+  Type_de_logement, Porte_de_garage, Portail, Statut_occupation,
+  Situation_proprietaire, Dependances_particulieres, Etablissements,
+  Baremes_anah, Ergotherapeutes, Wiki_tags, Wiki_table. Les fiches wiki 1087 et
+  1262 n'ont pas de `photo_base64` (plus de 100 000 caractères, refusé par
+  NocoDB à l'insertion).
+- `mot_de_passe` vidé pour tous les ergos, sauf le compte ADMIN réservé au CRM
+  (Id 1), qui a un mot de passe propre au staging (`tmp/staging-credentials.txt`,
+  non versionné).
 
-## Snapshot importé
+Service API dédié : `apps/aidhabitat-api-staging2` (Easypanel), volume
+`aidhabitat-api-staging2-data`, domaines `api-staging.aidhabitat.fr` et
+`apps-aidhabitat-api-staging2.z5avx1.easypanel.host`. Même image que la prod,
+sans `AIRTABLE_TOKEN`, sans SMTP, sans sauvegarde des notes, avec ses propres
+secrets de session. Correspondance des tables : `tmp/app-ergo-staging-table-ids.json`.
+
+⚠️ `apps/aidhabitat-api-staging` est la **production** (`api.aidhabitat.fr`,
+appelée aussi par le CRM) malgré son nom.
+
+## Historique : snapshot de juin 2026 (base supprimée)
 
 Snapshot anonymisé généré depuis le backup production du 2026-06-03 :
 

@@ -1532,7 +1532,9 @@ class SyncRepository {
       {
         'remote_revision': revision,
         'remote_snapshot_exists': 1,
-        'updated_at': DateTime.now().toIso8601String(),
+        // `updated_at` stays the real edit time of the list: bumping it to
+        // the acknowledgement time would make an old list look recent when
+        // it is compared with another device's edit.
       },
       where: 'dossier_local_id = ?',
       whereArgs: [dossierId],
