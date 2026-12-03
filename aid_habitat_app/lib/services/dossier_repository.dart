@@ -15,6 +15,7 @@ import 'sync_mutation.dart';
 import 'housing_visit_handoff.dart';
 import 'collection_mutation_contract.dart';
 import 'context_sync_protocol.dart';
+import 'server_clock.dart';
 import 'visit_recommendations_publication.dart';
 
 class SyncConflictReview {
@@ -4217,6 +4218,9 @@ class DossierRepository {
     bool forceSync = false,
   }) async {
     final now = DateTime.now().toIso8601String();
+    // Real edit time of this list, on the server's clock. It is what decides
+    // between two devices (the later edit wins), never the arrival order.
+    final editedAt = ServerClock.instance.nowIso();
     final existing = await txn.query(
       'visit_recommendations',
       where: 'dossier_local_id = ?',
@@ -4246,7 +4250,7 @@ class DossierRepository {
     final data = <String, dynamic>{
       'dossier_local_id': dossierId,
       'items_json': newItemsJsonString,
-      'updated_at': now,
+      'updated_at': editedAt,
       'sync_state': SyncState.pendingSync.name,
     };
 
@@ -4337,6 +4341,7 @@ class DossierRepository {
       payload['envelope'] = <String, dynamic>{
         ...plan.envelope!,
         'writeId': queuedWriteId,
+        'editedAt': editedAt,
       };
       await txn.update(
         'sync_operations',
@@ -4667,6 +4672,7 @@ class DossierRepository {
       (snapshot['items'] as List).cast<Map<String, dynamic>>(),
       remoteRevision: snapshot['revision']?.toString(),
       remoteSnapshotExists: snapshot['snapshotExists'] == true,
+      remoteUpdatedAt: snapshot['updatedAt']?.toString(),
     );
   }
 
@@ -4739,6 +4745,9 @@ class DossierRepository {
             ...envelope,
             'writeId': writeId,
             'expectedRevision': remoteRevision,
+            // Publications queued before edit times existed carry none.
+            'editedAt':
+                envelope['editedAt'] ?? localAt.toUtc().toIso8601String(),
           };
         await txn.update(
           'sync_operations',
@@ -4807,6 +4816,7 @@ class DossierRepository {
     List<Map<String, dynamic>> remoteItems, {
     String? remoteRevision,
     bool remoteSnapshotExists = false,
+    String? remoteUpdatedAt,
   }) async {
     final db = await _database.database;
     return db.transaction((db) async {
@@ -4841,13 +4851,17 @@ class DossierRepository {
       );
       final hasLocalDrafts = merged.length > remoteItems.length;
 
-      final now = DateTime.now().toIso8601String();
+      // The local copy now equals the remote list: it carries the remote
+      // edit time, so a later comparison is made between real edit times.
+      final editedAt = DateTime.tryParse(remoteUpdatedAt ?? '') == null
+          ? ServerClock.instance.nowIso()
+          : remoteUpdatedAt!;
       final data = <String, dynamic>{
         'dossier_local_id': dossierId,
         'items_json': jsonEncode(merged),
         'remote_revision': remoteRevision,
         'remote_snapshot_exists': remoteSnapshotExists ? 1 : 0,
-        'updated_at': now,
+        'updated_at': editedAt,
         // Si on a des drafts, on garde pendingSync pour que le prochain
         // refresh ne tente pas de les écraser. Sinon synced.
         'sync_state': hasLocalDrafts

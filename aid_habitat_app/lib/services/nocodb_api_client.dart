@@ -10,6 +10,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 
 import '../models/types.dart';
 import 'app_config.dart';
+import 'server_clock.dart';
 import 'document_repository.dart' show InlineDocumentBytes, InlineDocumentOrder;
 import 'note_repository.dart' show InlinePlanBytes;
 
@@ -1051,12 +1052,14 @@ class NocodbApiClient {
       };
     }
 
+    final requestStartedAt = DateTime.now();
     final response = await _client
         .get(
           Uri.parse('$_baseUrl/api/visit-recommendations/$dossierId'),
           headers: _headers,
         )
         .timeout(_defaultTimeout);
+    final responseReceivedAt = DateTime.now();
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw Exception(
@@ -1068,6 +1071,11 @@ class NocodbApiClient {
       throw Exception('Unexpected visit recommendations payload');
     }
     final data = (payload['data'] as Map?)?.cast<String, dynamic>() ?? const {};
+    ServerClock.instance.recordSample(
+      serverTimeIso: data['serverTime']?.toString(),
+      requestStartedAt: requestStartedAt,
+      responseReceivedAt: responseReceivedAt,
+    );
     final items = (data['items'] as List?) ?? const [];
     return <String, dynamic>{
       ...data,
@@ -1189,6 +1197,7 @@ class NocodbApiClient {
     }
     // Wrappé dans `_runWithTransientGuard` (cf. updateDossier) — les
     // ClientException "Load failed" iPad sont reclassées en transitoires.
+    final requestStartedAt = DateTime.now();
     final response = await _runWithTransientGuard(
       'Remote visit recommendations update',
       () => _client
@@ -1199,6 +1208,19 @@ class NocodbApiClient {
           )
           .timeout(const Duration(seconds: 60)),
     );
+    final responseReceivedAt = DateTime.now();
+    try {
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map) {
+        final data = decoded['data'];
+        ServerClock.instance.recordSample(
+          serverTimeIso: (data is Map ? data['serverTime'] : null)?.toString() ??
+              decoded['serverTime']?.toString(),
+          requestStartedAt: requestStartedAt,
+          responseReceivedAt: responseReceivedAt,
+        );
+      }
+    } catch (_) {}
     if (response.statusCode == 409 || response.statusCode == 428) {
       Map<String, dynamic>? remoteData;
       try {
