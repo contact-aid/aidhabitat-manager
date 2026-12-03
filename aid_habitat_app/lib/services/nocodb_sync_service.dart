@@ -1356,9 +1356,18 @@ class NocodbSyncService {
         'Publication des préconisations non confirmée.',
       );
     }
+    List<Map<String, dynamic>>? castItems(Object? value) => value is List
+        ? value
+              .whereType<Map>()
+              .map((item) => item.cast<String, dynamic>())
+              .toList()
+        : null;
+    final merged = result['merged'] == true;
     await _syncRepository.storeVisitRecommendationsRemoteRevision(
       dossierId: dossierId,
       revision: revision,
+      sentItems: merged ? castItems(items) : null,
+      mergedItems: merged ? castItems(result['items']) : null,
     );
   }
 

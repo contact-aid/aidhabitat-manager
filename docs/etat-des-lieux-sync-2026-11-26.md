@@ -240,3 +240,17 @@ Commit `e6bdfbe` sur la branche `claude/sync-archive-etape1` (partie de `claude/
 - Retour arrière API : `ep app update-source-image apps/aidhabitat-api-staging --image ghcr.io/contact-aid/aidhabitat-api:sync-fixes-6d8ad1fb1e2febb09d63f2d672fa6ef9af4f9d54 --yes` puis `ep app deploy apps/aidhabitat-api-staging --yes`.
 - Archive **allumée** le 26/11 : `AIDHABITAT_SYNC_ARCHIVE=1` ajouté par Renan dans Easypanel, API redéployée. Conteneur démarré à 14 h 41 UTC, variable présente, `AIDHABITAT_CONDITIONAL_SYNC=1` toujours présent. Pour éteindre : retirer la ligne et redéployer.
 - App web publiée en **1.0.0+116** (image `aidhabitat-web:sync-archive-926e44b…`), avec l'écran « Valeurs archivées ». Retour arrière web : image `aidhabitat-web:release115-plan-quality-007edb5dcf9b61fa31f13ebb07b1ccf2dd6e200b`.
+
+## Préconisations : fusion une par une (03/12/2026)
+
+Branche `claude/sync-base-consolidee`, demande de fusion #137. **Non déployé.**
+
+- **Constat :** la règle « la vraie heure gagne » écrite le 26/11 comparait les listes entières et ne tenait pas. Après un refus, l'app se recalait sur la version du serveur et renvoyait sa liste : une saisie iPad de 10 h écrasait une saisie web de 11 h, sans archive.
+- **Nouvelle règle (serveur) :** quand deux appareils ont modifié la liste d'un même dossier, le serveur fusionne préconisation par préconisation. Un ajout d'un côté et une correction de l'autre sont gardés tous les deux. Si la même préconisation a changé des deux côtés, la saisie la plus récente reste et l'autre part dans `sync_archive`. Une suppression ne s'applique que si personne n'a modifié la préconisation entre-temps. Si l'archive est impossible, rien n'est écrit (503, réessai automatique).
+- **Point de départ de chaque appareil :** le serveur garde l'empreinte des 12 dernières versions de chaque liste (identifiants et hachages, aucun contenu) dans `visit-recommendations-history/` du dossier de données. Version de départ inconnue : la fusion ne supprime jamais rien.
+- **App :** elle annonce `merge: true` et applique la liste fusionnée renvoyée, sans toucher à ce qui a été saisi pendant l'envoi.
+- **Anciennes versions de l'app (jusqu'à la 117) :** comportement inchangé, la liste qui arrive remplace l'autre. Nouveauté : ce qu'elle écrase sans l'avoir vu est archivé.
+- **Interrupteur :** `AIDHABITAT_RECOMMENDATIONS_MERGE=1`. Éteint par défaut : déployer le code ne change que l'archive.
+- **Ordre de mise en service :** (1) API avec l'interrupteur éteint, (2) nouvelle version iPad et web, (3) allumer l'interrupteur, (4) rejouer sur le staging : ajout hors ligne sur l'iPad pendant une correction sur le web.
+- **Tests :** 640 serveur sur 640 (11 nouveaux scénarios de fusion), contrats 12, parcours critiques 20 sur 20, 1 076 tests de services de l'app. Pas encore essayé sur un vrai iPad ni sur le staging.
+- **Limites connues :** l'écran « Valeurs archivées » affiche ces entrées mais ne sait pas encore les restaurer d'un clic. L'heure d'une préconisation est celle de l'appareil, plafonnée à l'heure du serveur.
