@@ -120,6 +120,33 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   }
+  test('keeping the local list keeps the deletions made by hand', () async {
+    await db.update('sync_operations', {
+      'payload_json': await OfflineVault.instance.sealString(
+        jsonEncode({
+          'dossierId': 'dossier-1',
+          'items': [localItem],
+          'envelope': {
+            'protocolVersion': 1,
+            'writeId': '00000000-0000-4000-8000-000000000009',
+            'expectedRevision': revision,
+            'items': [localItem],
+            'merge': true,
+            'removedIds': ['gone'],
+          },
+        }),
+      ),
+    });
+    final review = (await repository.reviewVisitRecommendationsConflict(
+      'dossier-1',
+      snapshot(),
+    )).single;
+    await repository.resolveReviewedConflict(review, keepLocal: true);
+    final envelope = jsonDecode(await payload())['envelope'] as Map;
+    // Without the carried deletion the server keeps the recommendation and
+    // hands it back to this device.
+    expect(envelope['removedIds'], ['gone']);
+  });
   test(
     'legacy review is read-only; local choice uses reviewed revision',
     () async {

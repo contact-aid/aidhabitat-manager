@@ -15,7 +15,9 @@ import 'sync_mutation.dart';
 import 'housing_visit_handoff.dart';
 import 'collection_mutation_contract.dart';
 import 'context_sync_protocol.dart';
+import 'server_clock.dart';
 import 'visit_recommendations_publication.dart';
+import 'visit_recommendations_wiki_remap.dart';
 
 class SyncConflictReview {
   SyncConflictReview._({
@@ -660,8 +662,16 @@ class DossierRepository {
         final localItems = (review.localValues['items'] as List)
             .map((item) => (item as Map).cast<String, dynamic>())
             .toList();
+        // Deletions made by hand in the publication being replaced stay
+        // deletions: without them the server keeps those recommendations and
+        // hands them back, silently undoing what the user removed.
+        final queuedRemovedIds =
+            (originalPayload['envelope'] as Map?)?['removedIds'];
         final plan = planVisitRecommendationsPublication(
           items: localItems,
+          removedIds: keepLocal && queuedRemovedIds is List
+              ? queuedRemovedIds.map((id) => '$id').toSet()
+              : const <String>{},
           hadPublishedItems: true,
           hasPendingPublication: true,
           remoteSnapshotExists: review.remoteExists,
@@ -4192,10 +4202,13 @@ class DossierRepository {
         .toList();
   }
 
+  /// [removedIds] are the recommendations the user deleted by hand since
+  /// the last save: only those may be removed on the server.
   Future<void> saveVisitRecommendations(
     String dossierId,
     List<VisitRecommendationItem> items, {
     bool forceSync = false,
+    Set<String> removedIds = const <String>{},
   }) async {
     final db = await _database.database;
     await db.transaction(
@@ -4204,6 +4217,7 @@ class DossierRepository {
         dossierId,
         items,
         forceSync: forceSync,
+        removedIds: removedIds,
       ),
     );
     SyncEngine().notify();
@@ -4215,8 +4229,12 @@ class DossierRepository {
     String dossierId,
     List<VisitRecommendationItem> items, {
     bool forceSync = false,
+    Set<String> removedIds = const <String>{},
   }) async {
     final now = DateTime.now().toIso8601String();
+    // Real edit time of this list, on the server's clock. It is what decides
+    // between two devices (the later edit wins), never the arrival order.
+    final editedAt = ServerClock.instance.nowIso();
     final existing = await txn.query(
       'visit_recommendations',
       where: 'dossier_local_id = ?',
@@ -4227,7 +4245,28 @@ class DossierRepository {
     // wiki liée) → une préconisation "vide" en cours de saisie n'est pas
     // perdue si l'app redémarre avant que l'utilisateur ait choisi
     // l'item bibliothèque.
-    final itemsJson = items.map((e) => e.toJson()).toList();
+    // A screen that has not reloaded since the server merged this list
+    // still holds the old one: its save is rebased on the merged answer.
+    final rebasedItems = VisitRecommendationsMergeTracker.instance.rebase(
+      dossierId,
+      items.map((e) => e.toJson()).toList(),
+      removedIds: removedIds,
+    );
+    // Un écran ouvert avant la confirmation d'une fiche de bibliothèque
+    // créée hors ligne garde l'identifiant provisoire `local_draft_*`.
+    // On le remplace par l'identifiant définitif, sinon la préconisation
+    // sortirait pour toujours de la liste envoyée (et du rapport).
+    final storedItems = existing.isEmpty
+        ? const <Map<String, dynamic>>[]
+        : (jsonDecode(existing.first['items_json'] as String) as List)
+              .whereType<Map>()
+              .map((item) => item.cast<String, dynamic>())
+              .toList(growable: false);
+    final itemsJson = await canonicalizeWikiDraftReferences(
+      txn,
+      items: rebasedItems,
+      storedItems: storedItems,
+    );
     final newItemsJsonString = jsonEncode(itemsJson);
 
     // Optimisation 2026-05-13 : diff avec la liste existante. Si le
@@ -4246,7 +4285,7 @@ class DossierRepository {
     final data = <String, dynamic>{
       'dossier_local_id': dossierId,
       'items_json': newItemsJsonString,
-      'updated_at': now,
+      'updated_at': editedAt,
       'sync_state': SyncState.pendingSync.name,
     };
 
@@ -4254,7 +4293,7 @@ class DossierRepository {
     final row = existing.isEmpty ? null : existing.first;
     final queuedPublications = await txn.query(
       'sync_operations',
-      columns: const ['id'],
+      columns: const ['id', 'payload_json'],
       where: 'id = ? AND status IN (?, ?, ?, ?)',
       whereArgs: [
         opId,
@@ -4275,8 +4314,26 @@ class DossierRepository {
                     (item['wikiItemId'] as String? ?? '').trim().isNotEmpty,
               )
               .toList();
+    // Deletions already waiting in an unsent publication stay deletions.
+    final pendingRemovedIds = <String>{...removedIds};
+    for (final queued in queuedPublications) {
+      try {
+        final payload =
+            jsonDecode(
+                  await OfflineVault.instance.openString(
+                    queued['payload_json'] as String,
+                  ),
+                )
+                as Map<String, dynamic>;
+        final ids = (payload['envelope'] as Map?)?['removedIds'];
+        if (ids is List) pendingRemovedIds.addAll(ids.map((id) => '$id'));
+      } catch (_) {
+        // An unreadable pending payload only means no carried deletion.
+      }
+    }
     final plan = planVisitRecommendationsPublication(
       items: itemsJson,
+      removedIds: pendingRemovedIds,
       hadPublishedItems: previousLinkedItems.isNotEmpty,
       hasPendingPublication: queuedPublications.isNotEmpty,
       remoteSnapshotExists: row?['remote_snapshot_exists'] == 1,
@@ -4337,6 +4394,7 @@ class DossierRepository {
       payload['envelope'] = <String, dynamic>{
         ...plan.envelope!,
         'writeId': queuedWriteId,
+        'editedAt': editedAt,
       };
       await txn.update(
         'sync_operations',
@@ -4667,6 +4725,7 @@ class DossierRepository {
       (snapshot['items'] as List).cast<Map<String, dynamic>>(),
       remoteRevision: snapshot['revision']?.toString(),
       remoteSnapshotExists: snapshot['snapshotExists'] == true,
+      remoteUpdatedAt: snapshot['updatedAt']?.toString(),
     );
   }
 
@@ -4739,6 +4798,9 @@ class DossierRepository {
             ...envelope,
             'writeId': writeId,
             'expectedRevision': remoteRevision,
+            // Publications queued before edit times existed carry none.
+            'editedAt':
+                envelope['editedAt'] ?? localAt.toUtc().toIso8601String(),
           };
         await txn.update(
           'sync_operations',
@@ -4807,9 +4869,11 @@ class DossierRepository {
     List<Map<String, dynamic>> remoteItems, {
     String? remoteRevision,
     bool remoteSnapshotExists = false,
+    String? remoteUpdatedAt,
   }) async {
     final db = await _database.database;
-    return db.transaction((db) async {
+    var listChanged = false;
+    final applied = await db.transaction((db) async {
       final canMerge = await _canMergeRemoteChild(
         db: db,
         table: 'visit_recommendations',
@@ -4841,19 +4905,26 @@ class DossierRepository {
       );
       final hasLocalDrafts = merged.length > remoteItems.length;
 
-      final now = DateTime.now().toIso8601String();
+      // The local copy now equals the remote list: it carries the remote
+      // edit time, so a later comparison is made between real edit times.
+      final editedAt = DateTime.tryParse(remoteUpdatedAt ?? '') == null
+          ? ServerClock.instance.nowIso()
+          : remoteUpdatedAt!;
       final data = <String, dynamic>{
         'dossier_local_id': dossierId,
         'items_json': jsonEncode(merged),
         'remote_revision': remoteRevision,
         'remote_snapshot_exists': remoteSnapshotExists ? 1 : 0,
-        'updated_at': now,
+        'updated_at': editedAt,
         // Si on a des drafts, on garde pendingSync pour que le prochain
         // refresh ne tente pas de les écraser. Sinon synced.
         'sync_state': hasLocalDrafts
             ? SyncState.pendingSync.name
             : SyncState.synced.name,
       };
+      listChanged = existing.isEmpty
+          ? merged.isNotEmpty
+          : existing.first['items_json'] != data['items_json'];
       if (existing.isEmpty) {
         data['local_id'] = 'rec_${dossierId}_${_uuid()}';
         await db.insert('visit_recommendations', data);
@@ -4867,5 +4938,12 @@ class DossierRepository {
       }
       return true;
     });
+    // An open screen keeps its own copy of the list: tell it as soon as the
+    // server list is stored, not only after the all-dossiers reload. A screen
+    // left on the older list re-saves it at the next edit.
+    if (applied && listChanged) {
+      VisitRecommendationsMergeTracker.instance.notifyRemoteList(dossierId);
+    }
+    return applied;
   }
 }
