@@ -7,6 +7,9 @@ import { gzipSync, gunzipSync } from 'node:zlib';
 import { createKeyedSerialExecutor } from './keyedSerialExecutor.mjs';
 
 import { callNocoTool, requestConditionalNocodbRest } from './nocodbMcpClient.mjs';
+import { createGoogleDriveClientFromEnv } from './googleDrive.mjs';
+import { createDriveFolderResolver } from './driveFolders.mjs';
+import { createDriveOffloader, hasDriveColumns, isDriveOffloadEnabled } from './driveOffload.mjs';
 import { notePageReadFields } from './notePageFields.mjs';
 import { isIndependentNote, stampNoteInitialization, readNoteDrawing } from './independentNotes.mjs';
 
@@ -132,6 +135,7 @@ const REQUIRE_NOCODB_ON_SERVERLESS = String(
 ).trim() === '1';
 
 const MAX_NOCODB_LONG_TEXT_LENGTH = 100000;
+const DRIVE_OFFLOAD_DELAY_MS = 15_000;
 const DOCUMENT_CONTENT_CHUNK_SIZE = 95000;
 
 const previewDataUrlForStorage = (previewDataUrl) => {
@@ -964,10 +968,44 @@ const defaultStoreIO = { queryAll, createRecord, updateRecord, deleteRecord,
 // Process-local protection only. Multiple writers need a distributed uniqueness gate.
 const serializeNoteWrite = createKeyedSerialExecutor();
 const serializeMandateImport = createKeyedSerialExecutor();
+// Google Drive : créé à la demande depuis les variables d'environnement.
+// Sans identifiants Google, `drive` vaut null et rien ne change.
+let defaultDriveDeps;
+const getDefaultDriveDeps = () => {
+  if (defaultDriveDeps !== undefined) return defaultDriveDeps;
+  try {
+    const drive = createGoogleDriveClientFromEnv(process.env);
+    defaultDriveDeps = drive ? {
+      drive,
+      resolveFolders: process.env.AIRTABLE_TOKEN
+        ? createDriveFolderResolver({ token: process.env.AIRTABLE_TOKEN })
+        : async () => null,
+    } : null;
+  } catch (error) {
+    console.error('[drive] configuration Google Drive invalide :', error?.message || error);
+    defaultDriveDeps = null;
+  }
+  return defaultDriveDeps;
+};
+
 export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, documentChunksTableId,
-  notePagesTableId, preferLocal = false, io = defaultStoreIO }) => {
+  notePagesTableId, preferLocal = false, io = defaultStoreIO, driveDeps = getDefaultDriveDeps() }) => {
   const { queryAll, createRecord, updateRecord, deleteRecord,
     callNocoTool, requestConditionalNocodbRest } = io;
+  let documentFieldNamesPromise = null;
+  const getDocumentFieldNames = async () => {
+    if (!documentFieldNamesPromise) {
+      documentFieldNamesPromise = callNocoTool('getTableSchema', { tableId: String(documentsTableId) })
+        .then((schema) => new Set(asArray(schema?.fields).map((entry) => stringValue(entry?.title)).filter(Boolean)))
+        .catch(() => { documentFieldNamesPromise = null; return new Set(); });
+    }
+    return documentFieldNamesPromise;
+  };
+  const driveColumnsReady = async () => Boolean(driveDeps) && hasDriveColumns(await getDocumentFieldNames());
+  const driveOffloader = driveDeps ? createDriveOffloader({
+    queryAll, updateRecord, deleteRecord, documentsTableId, documentChunksTableId,
+    drive: driveDeps.drive, resolveFolders: driveDeps.resolveFolders, getDocumentFieldNames,
+  }) : null;
   const noteContent = createNoteContentStore({ tableId: documentChunksTableId,
     queryAll, createRecord, inlineEncode: compressDrawingForStorage, inlineDecode: decompressDrawingForRead });
   const readContent = (record, kind, maxBytes) => noteContent.read(field(record, kind), noteContentOwner({
@@ -1404,6 +1442,9 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
           tags_json: JSON.stringify(resolvedTags),
           contenu_base64: storedInlineContent,
           ...(isReport ? { created_at: now } : {}),
+          // Nouveau contenu : l'ancien lien Drive ne correspond plus.
+          ...(await driveColumnsReady()
+            ? { drive_file_id: '', drive_url: '', drive_md5: '', drive_synced_at: null } : {}),
           updated_at: now,
         });
       } catch (error) {
@@ -1995,8 +2036,10 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
 
   async getDocumentContent(documentId) {
     if (isNoteChunkKey(documentId)) return null;
+    const withDrive = await driveColumnsReady();
     const record = latestRecord(await queryAll(documentsTableId, {
-      fields: ['uuid_source', 'beneficiaire_id', 'nom_fichier', 'mime_type', 'contenu_base64'],
+      fields: ['uuid_source', 'beneficiaire_id', 'nom_fichier', 'mime_type', 'contenu_base64',
+        ...(withDrive ? ['drive_file_id'] : [])],
       where: `(uuid_source,eq,${JSON.stringify(String(documentId))})`,
     }));
 
@@ -2010,6 +2053,11 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
       : (await listDocumentChunks(documentChunksTableId, stringValue(field(record, 'uuid_source') || documentId)))
         .map((chunk) => stringValue(field(chunk, 'chunk_base64')))
         .join('');
+    // Plus de copie sur le serveur : le fichier est dans le Drive du dossier.
+    const driveFileId = withDrive ? stringValue(field(record, 'drive_file_id')) : '';
+    const buffer = !chunkedContent && driveFileId
+      ? await driveDeps.drive.downloadFile(driveFileId)
+      : Buffer.from(chunkedContent, 'base64');
 
     return {
       patientId: stringValue(field(record, 'beneficiaire_id')),
@@ -2018,7 +2066,7 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
         stringValue(field(record, 'mime_type')),
         stringValue(field(record, 'nom_fichier')),
       ),
-      buffer: Buffer.from(chunkedContent, 'base64'),
+      buffer,
     };
   },
   };
@@ -2027,11 +2075,36 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
     payload.scopeId || payload.dossierId || payload.patientId,
     payload.tabKey, payload.subTabKey || '',
   ]);
+  // Envoi vers Drive en tâche de fond, après coup : l'enregistrement de
+  // l'ergo ne dépend jamais de Google. Un échec laisse le fichier dans
+  // NocoDB ; le script tools/offload-documents-to-drive.mjs reprendra.
+  const driveInFlight = new Set();
+  const scheduleDriveOffload = (document) => {
+    const uuid = stringValue(document?.id);
+    if (!driveOffloader || !isDriveOffloadEnabled() || !uuid || driveInFlight.has(uuid)) return;
+    driveInFlight.add(uuid);
+    setTimeout(() => {
+      driveOffloader.offloadDocument(uuid)
+        .then((result) => {
+          if (!['offloaded', 'already', 'no_folder', 'skipped_mandat'].includes(result.status)) {
+            console.warn(`[drive] document ${uuid} non envoyé : ${result.status}`);
+          }
+        })
+        .catch((error) => console.warn(`[drive] envoi ${uuid} échoué, copie serveur conservée :`, error?.message || error))
+        .finally(() => driveInFlight.delete(uuid));
+    }, DRIVE_OFFLOAD_DELAY_MS).unref?.();
+  };
+  const upsertDocumentWithDrive = async (payload) => {
+    const document = await adapter.upsertDocument(payload);
+    scheduleDriveOffload(document);
+    return document;
+  };
   return { ...adapter,
+    driveOffloader,
     upsertDocument: (payload) => stringValue(payload.documentLocalId).startsWith('doc_mandat_')
       ? serializeMandateImport(JSON.stringify([documentsTableId, payload.patientId, payload.documentLocalId]),
         () => adapter.upsertDocument(payload))
-      : adapter.upsertDocument(payload),
+      : upsertDocumentWithDrive(payload),
     // Share the lock with page-number allocation, including a page created
     // between a missing-page GET and an upsert. No destructive deduplication.
     upsertNotePage: (payload) => serializeNoteWrite(noteGroupKey(payload), () => adapter.upsertNotePage(payload)),
@@ -2337,6 +2410,12 @@ export const createMobileSyncStore = ({ absoluteUrl, preferLocal = false }) => {
     async getDocumentContent(documentId) {
       const adapter = await getAdapter();
       return adapter.getDocumentContent(documentId);
+    },
+
+    /** Outil de ménage (tools/offload-documents-to-drive.mjs). */
+    async getDriveOffloader() {
+      const adapter = await getAdapter();
+      return adapter.driveOffloader || null;
     },
   };
 };
