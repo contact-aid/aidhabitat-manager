@@ -296,3 +296,20 @@ gagnait toute comparaison contre une modification web de la dernière heure.
 
 Correctif (app seulement) : l'écran écrit l'heure en temps universel, et l'envoi
 convertit les heures locales déjà enregistrées. À rejouer sur le staging.
+
+### Règle précisée par Renan : les textes libres ne disparaissent jamais (04/12/2026)
+
+- Champs courts d'une préconisation (titre, fiche wiki) : la vraie heure gagne,
+  l'autre version est archivée.
+- Note : fusion du texte (`mergeVisitRecommendationNotes`). Ajouts à des endroits
+  différents : les deux sont gardés. Ajouts au même endroit : gardés l'un après
+  l'autre, dans l'ordre des modifications. Même passage réécrit des deux côtés :
+  la note garde la version la plus récente, puis l'autre sous une ligne
+  « — Autre version, modifiée le JJ/MM/AAAA à HH:MM — ».
+- La version la plus ancienne reste archivée dans `sync_archive` (raisons
+  `note_combined`, `note_kept_both_versions`) par sécurité.
+- L'historique des révisions garde désormais aussi le texte des notes des 12
+  dernières révisions (fichier serveur), pour connaître le texte de départ.
+
+Staging : image `reco-merge-e17c6fbd…` déployée sur `aidhabitat-api-staging2`.
+Production inchangée (`926e44b`). À rejouer sur l'iPad réel.
