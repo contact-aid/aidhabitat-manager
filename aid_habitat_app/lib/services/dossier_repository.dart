@@ -16,6 +16,7 @@ import 'housing_visit_handoff.dart';
 import 'collection_mutation_contract.dart';
 import 'context_sync_protocol.dart';
 import 'visit_recommendations_publication.dart';
+import 'visit_recommendations_wiki_remap.dart';
 
 class SyncConflictReview {
   SyncConflictReview._({
@@ -4227,7 +4228,21 @@ class DossierRepository {
     // wiki liée) → une préconisation "vide" en cours de saisie n'est pas
     // perdue si l'app redémarre avant que l'utilisateur ait choisi
     // l'item bibliothèque.
-    final itemsJson = items.map((e) => e.toJson()).toList();
+    // Un écran ouvert avant la confirmation d'une fiche de bibliothèque
+    // créée hors ligne garde l'identifiant provisoire `local_draft_*`.
+    // On le remplace par l'identifiant définitif, sinon la préconisation
+    // sortirait pour toujours de la liste envoyée (et du rapport).
+    final storedItems = existing.isEmpty
+        ? const <Map<String, dynamic>>[]
+        : (jsonDecode(existing.first['items_json'] as String) as List)
+              .whereType<Map>()
+              .map((item) => item.cast<String, dynamic>())
+              .toList(growable: false);
+    final itemsJson = await canonicalizeWikiDraftReferences(
+      txn,
+      items: items.map((e) => e.toJson()).toList(),
+      storedItems: storedItems,
+    );
     final newItemsJsonString = jsonEncode(itemsJson);
 
     // Optimisation 2026-05-13 : diff avec la liste existante. Si le

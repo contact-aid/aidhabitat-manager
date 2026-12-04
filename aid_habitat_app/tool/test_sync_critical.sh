@@ -56,6 +56,10 @@ bash "$script_dir/test_safely.sh" \
   test/services/agent5_wiki_commit_test.dart \
   test/services/agent5_wiki_transport_test.dart \
   test/services/agent2_visit_recommendations_wiki_remap_test.dart \
+  test/services/recommendations_wiki_draft_alias_test.dart \
+  test/services/single_tab_report_loss_test.dart \
+  test/screens/visit_report/single_tab_report_loss_screen_test.dart \
+  test/screens/visit_report/recommendations_confirmed_wiki_id_test.dart \
   test/services/sync_conflict_resolution_test.dart \
   test/services/sync_mutation_test.dart \
   test/services/note_read_only_hydration_test.dart \
