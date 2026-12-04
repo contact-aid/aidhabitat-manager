@@ -91,6 +91,13 @@ bool isTransientErrorLike(Object error) {
   if (error is HttpException) return true;
   if (error is http.ClientException) return true;
   final s = error.toString().toLowerCase();
+  // Page HTML lue à la place d'une réponse JSON (portail captif d'un
+  // Wi-Fi qui vient de revenir, page d'erreur d'un proxy) : le décodage
+  // échoue sur le premier « < ». Ce n'est pas un refus de l'API.
+  if (error is FormatException &&
+      (s.contains('<!doctype html') || s.contains('<html'))) {
+    return true;
+  }
   // Short-circuit : si le message porte un code 4xx permanent, on
   // refuse la classification transient quoi qu'il arrive (sinon le
   // pattern `clientexception` ou autre pourrait dominer et masquer
