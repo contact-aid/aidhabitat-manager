@@ -8,6 +8,7 @@ import {
   createVisitRecommendationsRevisionHistory,
   hashVisitRecommendationsRequest,
   mergeVisitRecommendationItems,
+  mergeVisitRecommendationNotes,
   visitRecommendationItemFingerprint,
 } from './visitRecommendationsPublication.mjs';
 
@@ -515,7 +516,7 @@ test('merge: an addition on one device and a correction on the other are both ke
   assert.equal(store.current.requestHash, hashVisitRecommendationsRequest(store.current));
 });
 
-test('merge: an older offline edit never overwrites a later edit of the same recommendation', async () => {
+test('merge: a passage rewritten on both sides keeps both versions in the note, newer first', async () => {
   const clock = { now: '2026-12-03T09:00:00.000Z' };
   const store = memoryStore(null);
   const { publish, archived } = mergingPublisher(store, { clock });
@@ -525,34 +526,73 @@ test('merge: an older offline edit never overwrites a later edit of the same rec
   clock.now = '2026-12-03T12:00:00.000Z';
   const first = await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'IPAD 10h', '2026-12-03T10:00:00.000Z')], { writeId: writeThree, expectedRevision: writeOne }) });
 
-  assert.deepEqual(notes(store), { a: 'WEB 11h' });
-  assert.equal(first.snapshot.items[0].note, 'WEB 11h');
+  const merged = 'WEB 11h\n\n— Autre version, modifiée le 03/12/2026 à 11:00 —\nIPAD 10h';
+  assert.deepEqual(notes(store), { a: merged });
+  assert.equal(first.snapshot.items[0].note, merged);
+  assert.equal(first.snapshot.items[0].updatedAt, '2026-12-03T12:00:00.000Z');
+  // Nothing left the note, and the older version is archived as a safety net.
   assert.equal(archived.length, 1);
-  assert.equal(archived[0].reason, 'older_device_edit');
+  assert.equal(archived[0].reason, 'note_kept_both_versions');
   assert.equal(archived[0].lost.note, 'IPAD 10h');
-  assert.equal(archived[0].kept.note, 'WEB 11h');
+  assert.equal(archived[0].kept.note, merged);
 
-  // The device applied the answer: publishing again from the merged revision
-  // carries the web text and changes nothing.
-  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'WEB 11h', '2026-12-03T11:00:00.000Z')], { writeId: writeFour, expectedRevision: writeThree }) });
-  assert.deepEqual(notes(store), { a: 'WEB 11h' });
+  // The device applied the answer: publishing again changes nothing.
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', merged, '2026-12-03T12:00:00.000Z')], { writeId: writeFour, expectedRevision: writeThree }) });
+  assert.deepEqual(notes(store), { a: merged });
   assert.equal(archived.length, 1);
 });
 
-test('merge: a later offline edit wins and the replaced text is archived', async () => {
+test('merge: text added at the same place on both sides is kept from both, in edit order', async () => {
   const clock = { now: '2026-12-03T09:00:00.000Z' };
   const store = memoryStore(null);
   const { publish, archived } = mergingPublisher(store, { clock });
-  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'depart', '2026-12-03T09:00:00.000Z')], { writeId: writeOne, expectedRevision: null }) });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'Barre a 80 cm.', '2026-12-03T09:00:00.000Z')], { writeId: writeOne, expectedRevision: null }) });
   clock.now = '2026-12-03T14:00:00.000Z';
-  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'WEB 14h', '2026-12-03T14:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'Barre a 80 cm. [web]', '2026-12-03T14:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
   clock.now = '2026-12-03T16:00:00.000Z';
-  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'IPAD 15h', '2026-12-03T15:00:00.000Z')], { writeId: writeThree, expectedRevision: writeOne }) });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'Barre a 80 cm. test iPad', '2026-12-03T13:00:00.000Z')], { writeId: writeThree, expectedRevision: writeOne }) });
 
-  assert.deepEqual(notes(store), { a: 'IPAD 15h' });
+  assert.deepEqual(notes(store), { a: 'Barre a 80 cm. test iPad [web]' });
   assert.equal(archived.length, 1);
-  assert.equal(archived[0].reason, 'older_server_edit');
-  assert.equal(archived[0].lost.note, 'WEB 14h');
+  assert.equal(archived[0].reason, 'note_combined');
+});
+
+test('merge: text added at different places on both sides is all kept', () => {
+  const base = new Map([['a', 'x']]);
+  base.notes = new Map([['a', 'Ligne un.\nLigne deux.']]);
+  const result = mergeVisitRecommendationItems({
+    base,
+    server: [timed('a', 'Ligne un, corrigee.\nLigne deux.', '2026-12-03T11:00:00.000Z')],
+    incoming: [timed('a', 'Ligne un.\nLigne deux. Ajout iPad.', '2026-12-03T10:00:00.000Z')],
+    now: '2026-12-03T12:00:00.000Z',
+  });
+  assert.equal(result.items[0].note, 'Ligne un, corrigee.\nLigne deux. Ajout iPad.');
+  assert.equal(result.archived[0].reason, 'note_combined');
+});
+
+test('merge: note merging never drops text, with or without a known starting text', () => {
+  assert.deepEqual(mergeVisitRecommendationNotes({ older: 'abc', newer: 'abc' }), { text: 'abc', mode: 'same' });
+  assert.equal(mergeVisitRecommendationNotes({ older: '', newer: 'abc' }).text, 'abc');
+  assert.equal(mergeVisitRecommendationNotes({ older: 'abc', newer: '   ' }).text, 'abc');
+  assert.equal(mergeVisitRecommendationNotes({ older: 'debut fin', newer: 'debut milieu fin' }).text, 'debut milieu fin');
+  // One side erased a sentence the other kept and extended: the text stays.
+  assert.equal(mergeVisitRecommendationNotes({ base: 'A. B.', older: 'A. B. C.', newer: 'A.' }).text.includes('C.'), true);
+  const both = mergeVisitRecommendationNotes({ base: 'rouge', older: 'vert', newer: 'bleu', olderItem: { updatedAt: 'pas une date' } });
+  assert.equal(both.mode, 'both_versions');
+  assert.equal(both.text, 'bleu\n\n— Autre version, non fusionnée —\nvert');
+});
+
+test('merge: short fields of a recommendation changed on both sides keep the later edit', () => {
+  const titled = (title, at) => ({ ...timed('a', 'note', at), customTitle: title });
+  const result = mergeVisitRecommendationItems({
+    server: [titled('titre web', '2026-12-03T14:00:00.000Z')],
+    incoming: [titled('titre iPad', '2026-12-03T15:00:00.000Z')],
+    now: '2026-12-03T16:00:00.000Z',
+  });
+  assert.equal(result.items[0].customTitle, 'titre iPad');
+  assert.equal(result.items[0].note, 'note');
+  assert.equal(result.archived[0].reason, 'older_server_edit');
+  assert.equal(result.archived[0].lost.customTitle, 'titre web');
 });
 
 test('merge: a removal applies only when nobody changed the recommendation meanwhile', async () => {
@@ -597,13 +637,13 @@ test('merge: without a known starting revision nothing is ever removed', async (
 });
 
 test('merge: an edit time ahead of the server clock cannot beat a real later edit', () => {
-  const server = [timed('a', 'serveur', '2026-12-03T11:59:00.000Z')];
-  const incoming = [timed('a', 'horloge en avance', '2026-12-03T18:00:00.000Z')];
-  const tie = mergeVisitRecommendationItems({ server: [timed('a', 'serveur', '2026-12-03T12:00:00.000Z')], incoming, now: '2026-12-03T12:00:00.000Z' });
-  assert.equal(tie.items[0].note, 'serveur');
-  const later = mergeVisitRecommendationItems({ server, incoming, now: '2026-12-03T12:00:00.000Z' });
-  assert.equal(later.items[0].note, 'horloge en avance');
-  assert.equal(later.archived[0].lost.note, 'serveur');
+  const titled = (title, at) => ({ ...timed('a', 'note', at), customTitle: title });
+  const incoming = [titled('horloge en avance', '2026-12-03T18:00:00.000Z')];
+  const tie = mergeVisitRecommendationItems({ server: [titled('serveur', '2026-12-03T12:00:00.000Z')], incoming, now: '2026-12-03T12:00:00.000Z' });
+  assert.equal(tie.items[0].customTitle, 'serveur');
+  const later = mergeVisitRecommendationItems({ server: [titled('serveur', '2026-12-03T11:59:00.000Z')], incoming, now: '2026-12-03T12:00:00.000Z' });
+  assert.equal(later.items[0].customTitle, 'horloge en avance');
+  assert.equal(later.archived[0].lost.customTitle, 'serveur');
 });
 
 test('merge: a build that does not merge still replaces the list, and what it had not seen is archived', async () => {
@@ -644,7 +684,7 @@ test('merge: replaying a merged write returns the merged list without writing ag
   assert.equal(store.compareAndSwapCalls, calls);
 });
 
-test('merge: the revision history keeps fingerprints only, for the latest revisions', async () => {
+test('merge: the revision history keeps fingerprints and note texts of the latest revisions only', async () => {
   const files = new Map();
   const history = createVisitRecommendationsRevisionHistory({
     read: async (id) => clone(files.get(id) ?? null),
@@ -659,5 +699,6 @@ test('merge: the revision history keeps fingerprints only, for the latest revisi
     ['a', visitRecommendationItemFingerprint(linkedItem('a'))],
     ['b', visitRecommendationItemFingerprint(linkedItem('b'))],
   ]);
-  assert.equal(JSON.stringify([...files.values()]).includes('Note a'), false);
+  assert.equal((await history.read('dossier-1', writeTwo)).notes.get('a'), linkedItem('a').note);
+  assert.equal(JSON.stringify([...files.values()]).includes(writeOne), false);
 });

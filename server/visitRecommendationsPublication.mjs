@@ -245,6 +245,91 @@ const editTimeMs = (item, nowMs) => {
   return Number.isFinite(nowMs) ? Math.min(parsed, nowMs) : parsed;
 };
 
+const commonPrefixLength = (a, b) => {
+  const max = Math.min(a.length, b.length);
+  let index = 0;
+  while (index < max && a[index] === b[index]) index += 1;
+  return index;
+};
+
+const commonSuffixLength = (a, b, limit) => {
+  let index = 0;
+  while (index < limit && a[a.length - 1 - index] === b[b.length - 1 - index]) index += 1;
+  return index;
+};
+
+/** One edit of [base] as "replace base[start, end) with [inserted]". */
+const singleEdit = (base, text) => {
+  const start = commonPrefixLength(base, text);
+  const suffix = commonSuffixLength(base, text, Math.min(base.length, text.length) - start);
+  return { start, end: base.length - suffix, inserted: text.slice(start, text.length - suffix) };
+};
+
+const joinTexts = (first, second) => (
+  !first || !second || /\s$/.test(first) || /^\s/.test(second) ? `${first}${second}` : `${first} ${second}`
+);
+
+const noteVersionLabel = (item) => {
+  const ms = Date.parse(stringValue(item?.updatedAt));
+  if (!Number.isFinite(ms)) return 'Autre version, non fusionnée';
+  const stamp = new Intl.DateTimeFormat('fr-FR', {
+    timeZone: 'Europe/Paris', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit',
+  }).format(new Date(ms)).replace(',', '').replace(/\s+/g, ' ');
+  return `Autre version, modifiée le ${stamp.replace(' ', ' à ')}`;
+};
+
+/**
+ * Merges two versions of a free-text note so that no text leaves the note.
+ *
+ * [older] and [newer] are the two versions in edit order; [base] is the text
+ * both started from, when it is still known.
+ * - additions made at different places are both applied;
+ * - two additions at the same place are kept one after the other, in edit
+ *   order;
+ * - a passage both sides rewrote keeps the newer note, followed by the older
+ *   one under a dated heading, for the user to tidy up.
+ * Returns `{ text, mode }` with mode `same`, `combined` or `both_versions`.
+ */
+export const mergeVisitRecommendationNotes = ({ base = null, older, newer, olderItem = null }) => {
+  const first = stringValue(older);
+  const second = stringValue(newer);
+  if (first === second) return { text: second, mode: 'same' };
+  if (!first.trim()) return { text: second, mode: 'combined' };
+  if (!second.trim()) return { text: first, mode: 'combined' };
+
+  const origin = typeof base === 'string'
+    ? base
+    // Without the common ancestor, what both versions share stands in for it.
+    : (() => {
+        const start = commonPrefixLength(first, second);
+        const suffix = commonSuffixLength(first, second, Math.min(first.length, second.length) - start);
+        return `${first.slice(0, start)}${first.slice(first.length - suffix)}`;
+      })();
+  const a = singleEdit(origin, first);
+  const b = singleEdit(origin, second);
+  const [left, right] = a.start <= b.start ? [a, b] : [b, a];
+
+  if (left.end <= right.start && !(left.start === right.start && left.end === right.end)) {
+    return {
+      text: `${origin.slice(0, left.start)}${left.inserted}${origin.slice(left.end, right.start)}${right.inserted}${origin.slice(right.end)}`,
+      mode: 'combined',
+    };
+  }
+  if (a.start === b.start && a.end === b.end && a.start === a.end) {
+    // Two additions at the very same place: both stay, in edit order.
+    const inserted = a.inserted.includes(b.inserted)
+      ? a.inserted
+      : b.inserted.includes(a.inserted) ? b.inserted : joinTexts(a.inserted, b.inserted);
+    return { text: `${origin.slice(0, a.start)}${inserted}${origin.slice(a.end)}`, mode: 'combined' };
+  }
+  if (second.includes(first)) return { text: second, mode: 'combined' };
+  if (first.includes(second)) return { text: first, mode: 'combined' };
+  return {
+    text: `${second.replace(/\s+$/, '')}\n\n— ${noteVersionLabel(olderItem)} —\n${first}`,
+    mode: 'both_versions',
+  };
+};
+
 /**
  * Merges a list published from an older revision with the list the server
  * holds now, one recommendation at a time.
@@ -254,7 +339,8 @@ const editTimeMs = (item, nowMs) => {
  * - an item only one side changed takes that side's version;
  * - an item only one side removed is removed, unless the other side changed
  *   it meanwhile (a modification is never destroyed by a removal);
- * - an item both sides changed keeps the later edit (item `updatedAt`).
+ * - an item both sides changed keeps the later edit (item `updatedAt`) for
+ *   its short fields, and merges the two notes (mergeVisitRecommendationNotes).
  * Without a base nothing is ever removed, and differing items are decided by
  * edit time. Every version that does not survive is returned in `archived`.
  */
@@ -294,13 +380,24 @@ export const mergeVisitRecommendationItems = ({ base = null, server, incoming, n
     const mineMs = editTimeMs(mine, nowMs);
     const theirsMs = editTimeMs(theirs, nowMs);
     const mineWins = Number.isFinite(mineMs) && (!Number.isFinite(theirsMs) || mineMs > theirsMs);
-    if (mineWins) {
-      items.push(mine);
-      archived.push({ id, reason: 'older_server_edit', lost: theirs, kept: mine });
-    } else {
-      items.push(theirs);
-      archived.push({ id, reason: 'older_device_edit', lost: mine, kept: theirs });
-    }
+    const [newer, older] = mineWins ? [mine, theirs] : [theirs, mine];
+    // Short fields take the later edit; the free-text note is merged so that
+    // neither side's text leaves the note.
+    const note = mergeVisitRecommendationNotes({
+      base: base?.notes instanceof Map && base.notes.has(id) ? base.notes.get(id) : null,
+      older: older.note,
+      newer: newer.note,
+      olderItem: older,
+    });
+    const kept = note.text === stringValue(newer.note)
+      ? newer
+      : { ...newer, note: note.text, ...(Number.isFinite(nowMs) ? { updatedAt: stringValue(now) } : {}) };
+    items.push(kept);
+    const shortFieldsDiffer = itemContentKey({ ...older, note: '' }) !== itemContentKey({ ...newer, note: '' });
+    const reason = note.mode === 'same' || shortFieldsDiffer
+      ? (mineWins ? 'older_server_edit' : 'older_device_edit')
+      : (note.mode === 'both_versions' ? 'note_kept_both_versions' : 'note_combined');
+    archived.push({ id, reason, lost: older, kept });
   }
 
   for (const theirs of serverItems) {
@@ -562,9 +659,11 @@ export const createVisitRecommendationsRevisionHistory = ({ read, write, keep = 
   return {
     async read(dossierId, revision) {
       const entry = (await load(dossierId)).find((item) => item?.revision === revision);
-      return entry && isPlainObject(entry.fingerprints)
-        ? new Map(Object.entries(entry.fingerprints))
-        : null;
+      if (!entry || !isPlainObject(entry.fingerprints)) return null;
+      const known = new Map(Object.entries(entry.fingerprints));
+      // The note texts let a later merge tell what each side added.
+      if (isPlainObject(entry.notes)) known.notes = new Map(Object.entries(entry.notes));
+      return known;
     },
     async record(dossierId, revision, items) {
       if (!revision || !Array.isArray(items)) return;
@@ -575,6 +674,7 @@ export const createVisitRecommendationsRevisionHistory = ({ read, write, keep = 
         fingerprints: Object.fromEntries(
           items.map((item) => [itemId(item), visitRecommendationItemFingerprint(item)]),
         ),
+        notes: Object.fromEntries(items.map((item) => [itemId(item), stringValue(item?.note)])),
       });
       await write(String(dossierId), { revisions: revisions.slice(-keep) });
     },
