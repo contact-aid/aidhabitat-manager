@@ -773,3 +773,67 @@ test('merge: the revision history keeps fingerprints and note texts of the lates
   assert.equal((await history.read('dossier-1', writeTwo)).notes.get('a'), linkedItem('a').note);
   assert.equal(JSON.stringify([...files.values()]).includes(writeOne), false);
 });
+
+// A web screen that was not refreshed re-saves the list it shows while saying
+// it starts from the latest revision (LEDEVIN, production, 2026-12-04).
+test('merge: a screen that was not refreshed cannot bring an older text back', async () => {
+  const clock = { now: '2026-12-04T10:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish, archived } = mergingPublisher(store, { clock });
+  const old = [timed('a', 'mesure 80 cm', '2026-12-04T10:00:00.000Z'), timed('b', 'barre', '2026-12-04T10:00:00.000Z')];
+  await publish({ dossierId: 'dossier-1', envelope: merging(old, { writeId: writeOne, expectedRevision: null }) });
+  clock.now = '2026-12-04T11:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([
+    timed('a', 'mesure 90 cm', '2026-12-04T11:00:00.000Z'), old[1],
+  ], { writeId: writeTwo, expectedRevision: writeOne }) });
+
+  // The stale screen still shows "80 cm"; the ergo edits the OTHER card.
+  clock.now = '2026-12-04T12:00:00.000Z';
+  const result = await publish({ dossierId: 'dossier-1', envelope: merging([
+    old[0], timed('b', 'barre coudee', '2026-12-04T12:00:00.000Z'),
+  ], { writeId: writeThree, expectedRevision: writeTwo }) });
+
+  assert.deepEqual(notes(store), { a: 'mesure 90 cm', b: 'barre coudee' });
+  assert.equal(result.merged, true, 'the device must apply the stored list');
+  assert.equal(result.snapshot.items[0].note, 'mesure 90 cm');
+  assert.deepEqual(archived.map((entry) => [entry.reason, entry.lost.note, entry.kept.note]),
+    [['stale_device_copy', 'mesure 80 cm', 'mesure 90 cm']]);
+});
+
+test('merge: going back to an earlier text on purpose still applies', async () => {
+  const clock = { now: '2026-12-04T10:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish, archived } = mergingPublisher(store, { clock });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'mesure 80 cm', '2026-12-04T10:00:00.000Z')], { writeId: writeOne, expectedRevision: null }) });
+  clock.now = '2026-12-04T11:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'mesure 90 cm', '2026-12-04T11:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  clock.now = '2026-12-04T12:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'mesure 80 cm', '2026-12-04T12:00:00.000Z')], { writeId: writeThree, expectedRevision: writeTwo }) });
+
+  assert.deepEqual(notes(store), { a: 'mesure 80 cm' });
+  assert.deepEqual(archived, []);
+
+  // And the text just left ("90 cm") is not mistaken for the current one.
+  clock.now = '2026-12-04T13:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'mesure 80 cm', '2026-12-04T12:00:00.000Z')], { writeId: writeFour, expectedRevision: writeThree }) });
+  assert.deepEqual(notes(store), { a: 'mesure 80 cm' });
+  assert.deepEqual(archived, []);
+});
+
+test('merge: a stale copy arriving with an outdated revision is ignored too', async () => {
+  const clock = { now: '2026-12-04T10:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish, archived } = mergingPublisher(store, { clock });
+  const writeFive = '00000000-0000-4000-8000-000000000006';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'v1', '2026-12-04T10:00:00.000Z')], { writeId: writeOne, expectedRevision: null }) });
+  clock.now = '2026-12-04T10:30:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'v2', '2026-12-04T10:30:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  clock.now = '2026-12-04T11:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'v3', '2026-12-04T11:00:00.000Z')], { writeId: writeThree, expectedRevision: writeTwo }) });
+  // A screen showing v1 claims to start from the v2 revision.
+  clock.now = '2026-12-04T12:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'v1', '2026-12-04T10:00:00.000Z')], { writeId: writeFive, expectedRevision: writeTwo }) });
+
+  assert.deepEqual(notes(store), { a: 'v3' });
+  assert.deepEqual(archived.map((entry) => entry.reason), ['stale_device_copy']);
+});

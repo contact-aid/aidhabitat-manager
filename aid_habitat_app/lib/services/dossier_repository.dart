@@ -4848,7 +4848,8 @@ class DossierRepository {
     String? remoteUpdatedAt,
   }) async {
     final db = await _database.database;
-    return db.transaction((db) async {
+    var listChanged = false;
+    final applied = await db.transaction((db) async {
       final canMerge = await _canMergeRemoteChild(
         db: db,
         table: 'visit_recommendations',
@@ -4897,6 +4898,9 @@ class DossierRepository {
             ? SyncState.pendingSync.name
             : SyncState.synced.name,
       };
+      listChanged = existing.isEmpty
+          ? merged.isNotEmpty
+          : existing.first['items_json'] != data['items_json'];
       if (existing.isEmpty) {
         data['local_id'] = 'rec_${dossierId}_${_uuid()}';
         await db.insert('visit_recommendations', data);
@@ -4910,5 +4914,12 @@ class DossierRepository {
       }
       return true;
     });
+    // An open screen keeps its own copy of the list: tell it as soon as the
+    // server list is stored, not only after the all-dossiers reload. A screen
+    // left on the older list re-saves it at the next edit.
+    if (applied && listChanged) {
+      VisitRecommendationsMergeTracker.instance.notifyRemoteList(dossierId);
+    }
+    return applied;
   }
 }

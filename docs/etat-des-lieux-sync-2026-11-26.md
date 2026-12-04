@@ -426,3 +426,13 @@ dans cette session.
 - Correction (04/12) : le script choisit le conteneur dont `NOCODB_BASE_ID` vaut `pskgbjythubfzv9` et s'arrête s'il n'y en a aucun ou plusieurs. Ancien script gardé sur le serveur : `/root/aidhabitat-tools/run-nocodb-backup-on-server.sh.avant-2026-12-04`. Sauvegarde manuelle relancée et vérifiée (voir ci-dessus).
 - À contrôler : la sauvegarde de la nuit du 04 au 05/12 doit de nouveau peser environ 1,6 Go ; et la copie du NAS du 04/12 est celle du staging.
 - Les scripts `tools/collect-sync-conflicts.sh` et `tools/diagnose-occupant-birthdates.sh` ont le même défaut (premier conteneur trouvé) : préciser le conteneur à la main en attendant.
+
+### Deux protections ajoutées à la fusion des préconisations (04/12, soir)
+
+Origine : l'enquête LEDEVIN sur la 117 a montré qu'un écran web resté sur une ancienne liste la réenregistre à la première retouche, en se présentant comme « à jour ». La cause complète du cas de Coralie n'est pas démontrée (voir `repro-ledevin-117/COMPTE-RENDU.md` dans le dossier de notes partagé) ; ces deux protections ferment le mécanisme reproduit, pas forcément son cas.
+
+- **Serveur ([server/visitRecommendationsPublication.mjs](../server/visitRecommendationsPublication.mjs)) :** l'historique garde, pour chaque préconisation, les empreintes de ses 60 derniers états (sans texte). Un envoi dont une préconisation est identique à un état antérieur, sans heure de modification plus récente que celle du serveur, est une copie d'écran en retard : la version du serveur est gardée, la copie part dans l'archive (`stale_device_copy`), et l'appareil reçoit la liste à appliquer. Revenir volontairement à un ancien texte reste possible (l'heure de modification est alors plus récente). Limite : au-delà de 60 états d'une même préconisation, une très vieille copie n'est plus reconnue.
+- **App ([dossier_repository.dart](../aid_habitat_app/lib/services/dossier_repository.dart), `mergeRemoteVisitRecommendationsPayload`) :** dès que la liste du serveur est enregistrée sur l'appareil et qu'elle diffère, l'écran ouvert est prévenu et se recharge, sans attendre le rechargement de tous les dossiers.
+- Tests : 3 nouveaux tests serveur, 1 test de service, 1 test d'écran. 620 tests serveur sur 620, 1 276 tests app (services et écrans) sur 1 276.
+- État : serveur déployé sur le **staging** seulement. La partie app demande un nouveau build (l'iPad de test de Renan est encore sur `9b012954`). Rien de cela n'est en production.
+- Le chemin « fiche de Bibliothèque tout juste créée » trouvé par l'enquête n'est pas traité ni testé sur cette branche.

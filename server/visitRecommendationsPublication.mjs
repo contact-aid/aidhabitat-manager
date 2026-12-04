@@ -351,8 +351,20 @@ export const mergeVisitRecommendationNotes = ({ base = null, older, newer, older
  * Without a base nothing is ever removed, and differing items are decided by
  * edit time. Every version that does not survive is returned in `archived`.
  */
-export const mergeVisitRecommendationItems = ({ base = null, server, incoming, now, removedIds = [] }) => {
+export const mergeVisitRecommendationItems = ({
+  base = null, server, incoming, now, removedIds = [], seen = null,
+}) => {
   const removed = new Set(removedIds);
+  // [seen] lists the earlier stored states of each item. A device copy that
+  // equals one of them and carries no later edit time is a screen that was not
+  // refreshed, not an edit: it must not bring the old text back.
+  const isStaleCopy = (mine, theirs, nowMs) => {
+    const past = seen instanceof Map ? seen.get(itemId(mine)) : null;
+    if (!(past instanceof Set) || !past.has(visitRecommendationItemFingerprint(mine))) return false;
+    const mineMs = editTimeMs(mine, nowMs);
+    const theirsMs = editTimeMs(theirs, nowMs);
+    return !(Number.isFinite(mineMs) && Number.isFinite(theirsMs) && mineMs > theirsMs);
+  };
   const nowMs = Date.parse(stringValue(now));
   const serverItems = Array.isArray(server) ? server : [];
   const incomingItems = Array.isArray(incoming) ? incoming : [];
@@ -387,6 +399,11 @@ export const mergeVisitRecommendationItems = ({ base = null, server, incoming, n
     }
     if (mineUnchanged) {
       items.push(theirs);
+      continue;
+    }
+    if (isStaleCopy(mine, theirs, nowMs)) {
+      items.push(theirs);
+      archived.push({ id, reason: 'stale_device_copy', lost: mine, kept: theirs });
       continue;
     }
     if (known !== undefined && visitRecommendationItemFingerprint(theirs) === known) {
@@ -494,6 +511,15 @@ export const createVisitRecommendationsPublisher = ({
     }
   };
 
+  const readSeen = async (dossierId) => {
+    try {
+      const seen = await history?.seen?.(dossierId);
+      return seen instanceof Map ? seen : null;
+    } catch {
+      return null;
+    }
+  };
+
   const remember = async (snapshot) => {
     try {
       await history?.record(snapshot.dossierId, snapshot.revision, snapshot.items);
@@ -549,10 +575,14 @@ export const createVisitRecommendationsPublisher = ({
           incoming: publishedItems,
           now: requestNow,
           removedIds: mutation.removedIds,
+          seen: await readSeen(mutation.dossierId),
         });
         nextItems = outcome.items;
         lost = outcome.archived;
-        merged = nextItems.length !== publishedItems.length;
+        // The device must apply the stored list whenever it differs from what
+        // it sent: kept items it lacked, or an old copy that was not applied.
+        merged = nextItems.length !== publishedItems.length
+          || outcome.archived.some((entry) => entry.reason === 'stale_device_copy');
       } else if (revisionMatches) {
         lost = lostVisitRecommendationItems(before?.items, publishedItems)
           .map((item) => ({ id: itemId(item), reason: 'removed', lost: item, kept: null }));
@@ -569,6 +599,7 @@ export const createVisitRecommendationsPublisher = ({
           incoming: publishedItems,
           now: requestNow,
           removedIds: mutation.removedIds,
+          seen: await readSeen(mutation.dossierId),
         });
         nextItems = outcome.items;
         lost = outcome.archived;
@@ -687,15 +718,41 @@ export const createVisitRecommendationsPublisher = ({
  * caller must store the file like the database itself.
  * `read` and `write` are injected so that the caller owns the storage.
  */
-export const createVisitRecommendationsRevisionHistory = ({ read, write, keep = 12 }) => {
+export const createVisitRecommendationsRevisionHistory = ({ read, write, keep = 12, keepSeen = 60 }) => {
   if (typeof read !== 'function' || typeof write !== 'function') {
     throw new TypeError('read and write are required');
   }
-  const load = async (dossierId) => {
+  const loadAll = async (dossierId) => {
     const stored = await read(String(dossierId));
-    return Array.isArray(stored?.revisions) ? stored.revisions : [];
+    return {
+      revisions: Array.isArray(stored?.revisions) ? stored.revisions : [],
+      seen: isPlainObject(stored?.seen) ? stored.seen : {},
+    };
   };
+  const load = async (dossierId) => (await loadAll(dossierId)).revisions;
   return {
+    /**
+     * Earlier stored states of each item (fingerprints only, no text), the
+     * current one excluded: what a screen that was not refreshed would resend.
+     */
+    async seen(dossierId) {
+      const { revisions, seen } = await loadAll(dossierId);
+      const current = revisions.at(-1)?.fingerprints ?? {};
+      const past = new Map();
+      const add = (id, fingerprint) => {
+        if (typeof fingerprint !== 'string' || current[id] === fingerprint) return;
+        if (!past.has(id)) past.set(id, new Set());
+        past.get(id).add(fingerprint);
+      };
+      for (const [id, list] of Object.entries(seen)) {
+        if (Array.isArray(list)) for (const fingerprint of list) add(id, fingerprint);
+      }
+      for (const entry of revisions.slice(0, -1)) {
+        if (!isPlainObject(entry?.fingerprints)) continue;
+        for (const [id, fingerprint] of Object.entries(entry.fingerprints)) add(id, fingerprint);
+      }
+      return past;
+    },
     async read(dossierId, revision) {
       const entry = (await load(dossierId)).find((item) => item?.revision === revision);
       if (!entry || !isPlainObject(entry.fingerprints)) return null;
@@ -706,8 +763,14 @@ export const createVisitRecommendationsRevisionHistory = ({ read, write, keep = 
     },
     async record(dossierId, revision, items) {
       if (!revision || !Array.isArray(items)) return;
-      const revisions = await load(dossierId);
+      const { revisions, seen } = await loadAll(dossierId);
       if (revisions.some((item) => item?.revision === revision)) return;
+      for (const item of items) {
+        const id = itemId(item);
+        const fingerprint = visitRecommendationItemFingerprint(item);
+        const list = Array.isArray(seen[id]) ? seen[id].filter((value) => value !== fingerprint) : [];
+        seen[id] = [...list, fingerprint].slice(-keepSeen);
+      }
       revisions.push({
         revision,
         fingerprints: Object.fromEntries(
@@ -715,7 +778,7 @@ export const createVisitRecommendationsRevisionHistory = ({ read, write, keep = 
         ),
         notes: Object.fromEntries(items.map((item) => [itemId(item), stringValue(item?.note)])),
       });
-      await write(String(dossierId), { revisions: revisions.slice(-keep) });
+      await write(String(dossierId), { revisions: revisions.slice(-keep), seen });
     },
   };
 };

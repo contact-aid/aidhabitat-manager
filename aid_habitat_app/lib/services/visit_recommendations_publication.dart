@@ -314,7 +314,8 @@ class VisitRecommendationsMergeTracker {
       >{};
   final _changes = StreamController<String>.broadcast();
 
-  /// Emits the local dossier id whose list was just merged by the server.
+  /// Emits the local dossier id whose stored list just changed from the
+  /// server: a merged publication answer, or a refreshed remote list.
   Stream<String> get changes => _changes.stream;
 
   void record({
@@ -328,6 +329,10 @@ class VisitRecommendationsMergeTracker {
     );
     _changes.add(dossierId);
   }
+
+  /// The list stored on this device was just replaced by the server's: an
+  /// open screen must reload it before its next save.
+  void notifyRemoteList(String dossierId) => _changes.add(dossierId);
 
   /// [items] as they must be saved: unchanged when no merge is pending.
   List<Map<String, dynamic>> rebase(
