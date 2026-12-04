@@ -277,10 +277,10 @@ const joinTexts = (first, second) => (
 const noteVersionLabel = (item) => {
   const ms = Date.parse(stringValue(item?.updatedAt));
   if (!Number.isFinite(ms)) return 'Autre version, non fusionnée';
-  const stamp = new Intl.DateTimeFormat('fr-FR', {
-    timeZone: 'Europe/Paris', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit',
-  }).format(new Date(ms)).replace(',', '').replace(/\s+/g, ' ');
-  return `Autre version, modifiée le ${stamp.replace(' ', ' à ')}`;
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('fr-FR', {
+    timeZone: 'Europe/Paris', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
+  }).formatToParts(new Date(ms)).map((part) => [part.type, part.value]));
+  return `Autre version, modifiée le ${parts.day}/${parts.month}/${parts.year} à ${parts.hour}:${parts.minute}`;
 };
 
 /**
@@ -374,7 +374,15 @@ export const mergeVisitRecommendationItems = ({ base = null, server, incoming, n
       continue;
     }
     if (itemContentKey(theirs) === itemContentKey(mine)) {
-      items.push(theirs);
+      // Same authored content: keep the stored edit times, with the library
+      // details resolved for this request.
+      items.push({
+        ...theirs,
+        wikiTitle: mine.wikiTitle,
+        wikiImageUrl: mine.wikiImageUrl,
+        wikiTag: mine.wikiTag,
+        wikiDescription: mine.wikiDescription,
+      });
       continue;
     }
     if (mineUnchanged) {
@@ -510,7 +518,7 @@ export const createVisitRecommendationsPublisher = ({
       if (before?.lastWriteId === mutation.writeId) {
         // A merged write stores the merged list, whose hash differs from the
         // request: the write id alone identifies the replay.
-        if (!matchesAppliedWrite(before, mutation) && !canMerge) {
+        if (!matchesAppliedWrite(before, mutation) && !mutation.mergeAware) {
           fail(409, 'VISIT_RECOMMENDATIONS_WRITE_ID_REUSED', {
             observed: snapshotForClient(before),
           });
@@ -518,6 +526,9 @@ export const createVisitRecommendationsPublisher = ({
         return {
           applied: true,
           replay: true,
+          // The stored list differs from the request when the first attempt
+          // was merged: the device must apply it, exactly as the first time.
+          merged: !matchesAppliedWrite(before, mutation),
           snapshot: snapshotForClient(before),
         };
       }
@@ -527,7 +538,9 @@ export const createVisitRecommendationsPublisher = ({
       let nextItems = publishedItems;
       let lost;
       let merged = false;
-      if (revisionMatches && canMerge && before) {
+      // This protection does not depend on [mergeConcurrent]: a device that
+      // applies the returned list never deletes by omission.
+      if (revisionMatches && mutation.mergeAware && before) {
         // Same revision: the device's edits apply as they are, but only its
         // explicit deletions remove anything.
         const outcome = mergeVisitRecommendationItems({
@@ -643,10 +656,11 @@ export const createVisitRecommendationsPublisher = ({
       if (outcome?.status === 'revision_changed') {
         const observed = outcome.snapshot ?? await store.read(mutation.dossierId);
         if (observed?.lastWriteId === mutation.writeId
-            && (canMerge || matchesAppliedWrite(observed, mutation))) {
+            && (mutation.mergeAware || matchesAppliedWrite(observed, mutation))) {
           return {
             applied: true,
             replay: true,
+            merged: !matchesAppliedWrite(observed, mutation),
             snapshot: snapshotForClient(observed),
           };
         }
@@ -668,8 +682,9 @@ export const createVisitRecommendationsPublisher = ({
 };
 
 /**
- * Remembers, per dossier, the item fingerprints of the latest revisions in
- * one small JSON file. It holds ids and hashes only, never the content.
+ * Remembers, per dossier, the item fingerprints and note texts of the latest
+ * revisions in one small JSON file. The note texts are personal data: the
+ * caller must store the file like the database itself.
  * `read` and `write` are injected so that the caller owns the storage.
  */
 export const createVisitRecommendationsRevisionHistory = ({ read, write, keep = 12 }) => {
