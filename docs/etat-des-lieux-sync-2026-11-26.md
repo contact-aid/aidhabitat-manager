@@ -402,3 +402,27 @@ dans cette session.
 - Correctif (commit `49dcf4f2`, branche `claude/sync-base-consolidee`) : quand une liste est enregistrée, les trois colonnes du 2ᵉ occupant (`prenom_occupant_2`, `nom_occupant_2`, `date_naissance_madame`) sont comparées telles que la liste les montre. La fiche enregistrée n'est pas modifiée par la comparaison. Test `server/beneficiaryHiddenSecondOccupantDate.test.mjs` : il échouait avant avec les deux mêmes refus qu'en production. 617 tests serveur sur 617.
 - Limite : quand une vraie date est saisie pour le 2ᵉ occupant, elle remplace la date cachée sans copie dans l'archive (personne ne pouvait la voir). Un 2ᵉ occupant ajouté sans date laisse la date cachée en place.
 - **Pas en production.** Après déploiement de l'API en production, toucher « Réessayer sans remplacer » sur HELLIN. Ne pas abandonner l'opération en attendant.
+
+### Déploiement du correctif HELLIN en production (04/12, vers 17 h)
+
+- Accord de Renan le 04/12 (« Va y fait tout ce que tu dois faire », en réponse à la question « je prépare ce correctif seul pour la production ? »).
+- Branche `claude/prod-occupant-cache` = version en ligne `926e44b` + le seul commit du correctif (`df46a1ce`, report de `49dcf4f2`). La fusion des préconisations n'y est pas. 600 tests serveur sur 600.
+- Image `ghcr.io/contact-aid/aidhabitat-api:occupant-cache-df46a1ce3e8842c0d6effd4a723c1c580e7ed5c2` ([run 47369275995](https://github.com/contact-aid/aidhabitat-manager/actions/runs/47369275995)), déployée sur `apps/aidhabitat-api-staging` (la production).
+- Contrôle : `https://api.aidhabitat.fr/api/health` répond `ready` avec `buildSha` `df46a1ce…` ; conteneur sur la base `pskgbjythubfzv9` ; aucune erreur dans les journaux des 3 premières minutes.
+- Sauvegarde avant déploiement : `aidhabitat-2026-12-04_15-54-23-111.json.gz` (1,6 Go, vérifiée, 102 bénéficiaires, 104 dossiers), dans `/srv/nocodb-backups`.
+- **Retour arrière :**
+  ```bash
+  ep app update-source-image apps/aidhabitat-api-staging --image ghcr.io/contact-aid/aidhabitat-api:sync-archive-926e44bc6e7e514ce65de5ee9ec99b522b11729e --yes
+  ep app deploy apps/aidhabitat-api-staging --yes
+  ```
+- Reste à faire par Renan : toucher « Réessayer sans remplacer » sur HELLIN. Non vérifié sur son appareil au moment d'écrire.
+- Tout nouveau correctif de production doit partir de `claude/prod-occupant-cache`.
+
+### Sauvegarde de nuit : le staging sauvegardé à la place de la production (04/12)
+
+- Constat : la sauvegarde du 04/12 à 02:30 pèse 8 Mo au lieu de 1,5 Go. Son journal indique la base `pxbqakyll77f2ly` (staging), 1 bénéficiaire.
+- Cause : `run-nocodb-backup-on-server.sh` prenait le premier conteneur dont le nom contient `aidhabitat-api`. Depuis la création de `aidhabitat-api-staging2`, c'est le staging qui sort en premier.
+- Conséquence : une seule nuit touchée (04/12). La sauvegarde de production du 03/12 est toujours sur le serveur. Avec la rotation à 2 fichiers, deux nuits de plus auraient suffi pour ne plus avoir aucune sauvegarde de production sur le serveur.
+- Correction (04/12) : le script choisit le conteneur dont `NOCODB_BASE_ID` vaut `pskgbjythubfzv9` et s'arrête s'il n'y en a aucun ou plusieurs. Ancien script gardé sur le serveur : `/root/aidhabitat-tools/run-nocodb-backup-on-server.sh.avant-2026-12-04`. Sauvegarde manuelle relancée et vérifiée (voir ci-dessus).
+- À contrôler : la sauvegarde de la nuit du 04 au 05/12 doit de nouveau peser environ 1,6 Go ; et la copie du NAS du 04/12 est celle du staging.
+- Les scripts `tools/collect-sync-conflicts.sh` et `tools/diagnose-occupant-birthdates.sh` ont le même défaut (premier conteneur trouvé) : préciser le conteneur à la main en attendant.
