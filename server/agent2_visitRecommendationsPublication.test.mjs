@@ -646,6 +646,47 @@ test('merge: a list that merely lacks recommendations never deletes them', async
   assert.deepEqual(archived.map((entry) => [entry.id, entry.reason]), [['b', 'removed']]);
 });
 
+test('merge: retrying a merged write tells the device again that the list was merged', async () => {
+  const clock = { now: '2026-12-03T09:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish } = mergingPublisher(store, { clock });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'a', '2026-12-03T09:00:00.000Z')], { writeId: writeOne, expectedRevision: null }) });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'a', '2026-12-03T09:00:00.000Z'), timed('b', 'b', '2026-12-03T09:30:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  const stale = merging([timed('a', 'a', '2026-12-03T09:00:00.000Z'), timed('c', 'c', '2026-12-03T10:00:00.000Z')], { writeId: writeThree, expectedRevision: writeOne });
+  const first = await publish({ dossierId: 'dossier-1', envelope: stale });
+  const retry = await publish({ dossierId: 'dossier-1', envelope: stale });
+  assert.equal(first.merged, true);
+  assert.equal(retry.replay, true);
+  assert.equal(retry.merged, true);
+  assert.equal(retry.snapshot.items.length, 3);
+  // A plain replay is not flagged.
+  const plain = merging(store.current.items, { writeId: writeFour, expectedRevision: writeThree });
+  await publish({ dossierId: 'dossier-1', envelope: plain });
+  assert.equal((await publish({ dossierId: 'dossier-1', envelope: plain })).merged, false);
+});
+
+test('merge: a merging device never deletes by omission, even with the merge switch off', async () => {
+  const store = memoryStore(null);
+  const archived = [];
+  const publish = createVisitRecommendationsPublisher({
+    store,
+    resolveWikiItem: async (id) => ({ id, title: `Bibliotheque ${id}`, imageUrl: '', tags: ['Salle de bain'], description: '' }),
+    now: () => '2026-12-03T09:00:00.000Z',
+    preferLocal: true,
+    mergeConcurrent: false,
+    archive: async (entries) => { archived.push(...entries); },
+  });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'a', '2026-12-03T09:00:00.000Z'), timed('b', 'b', '2026-12-03T09:00:00.000Z')], { writeId: writeOne, expectedRevision: null }) });
+  const result = await publish({ dossierId: 'dossier-1', envelope: merging([timed('n', 'n', '2026-12-03T09:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  assert.deepEqual(notes(store), { n: 'n', a: 'a', b: 'b' });
+  assert.equal(result.merged, true);
+  assert.deepEqual(archived, []);
+  // Retrying that write is a replay, not a reused write id.
+  const retry = await publish({ dossierId: 'dossier-1', envelope: merging([timed('n', 'n', '2026-12-03T09:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  assert.equal(retry.replay, true);
+  assert.equal(retry.merged, true);
+});
+
 test('merge: a recommendation removed elsewhere reappears when this device changed it', async () => {
   const clock = { now: '2026-12-03T09:00:00.000Z' };
   const store = memoryStore(null);
