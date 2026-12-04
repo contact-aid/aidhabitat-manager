@@ -661,8 +661,16 @@ class DossierRepository {
         final localItems = (review.localValues['items'] as List)
             .map((item) => (item as Map).cast<String, dynamic>())
             .toList();
+        // Deletions made by hand in the publication being replaced stay
+        // deletions: without them the server keeps those recommendations and
+        // hands them back, silently undoing what the user removed.
+        final queuedRemovedIds =
+            (originalPayload['envelope'] as Map?)?['removedIds'];
         final plan = planVisitRecommendationsPublication(
           items: localItems,
+          removedIds: keepLocal && queuedRemovedIds is List
+              ? queuedRemovedIds.map((id) => '$id').toSet()
+              : const <String>{},
           hadPublishedItems: true,
           hasPendingPublication: true,
           remoteSnapshotExists: review.remoteExists,

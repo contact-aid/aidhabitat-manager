@@ -623,9 +623,14 @@ export const createVisitRecommendationsPublisher = ({
         dossierId: mutation.dossierId,
         revision: mutation.writeId,
         lastWriteId: mutation.writeId,
-        requestHash: merged
-          ? hashVisitRecommendationsRequest({ dossierId: mutation.dossierId, items: nextItems })
-          : mutation.requestHash,
+        // The hash is the stored list's own. A merge can keep the server's
+        // copy of a recommendation the device sent unchanged (same text,
+        // edit times written differently) without reporting a merged list:
+        // the request's hash would then not match the row, which every later
+        // read rejects as corrupt.
+        requestHash: nextItems === publishedItems
+          ? mutation.requestHash
+          : hashVisitRecommendationsRequest({ dossierId: mutation.dossierId, items: nextItems }),
         items: nextItems,
         updatedAt: requestNow,
       };

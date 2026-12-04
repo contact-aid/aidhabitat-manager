@@ -837,3 +837,28 @@ test('merge: a stale copy arriving with an outdated revision is ignored too', as
   assert.deepEqual(notes(store), { a: 'v3' });
   assert.deepEqual(archived.map((entry) => entry.reason), ['stale_device_copy']);
 });
+
+test('merge: the stored hash always matches the stored list, even when the device formats edit times differently', async () => {
+  // Lists saved by older builds carry edit times without a time zone; a
+  // device sends the same recommendations with normalised times. The stored
+  // list keeps the server's times, so its hash must be the stored list's own:
+  // otherwise the row is rejected as corrupt at every later read.
+  const clock = { now: '2026-12-04T10:00:00.000Z' };
+  const old = (id) => ({ ...storedItem(id), createdAt: '2026-12-04T00:34:20.153993', updatedAt: '2026-12-04T00:34:45.471665' });
+  const store = memoryStore(snapshot([old('a'), old('b')]));
+  const { publish, history } = mergingPublisher(store, { clock });
+  await history.record('dossier-1', revision, store.current.items);
+  const sent = { ...linkedItem('a'), createdAt: '2026-12-03T23:34:20.153993Z', updatedAt: '2026-12-03T23:34:45.471665Z' };
+
+  const result = await publish({
+    dossierId: 'dossier-1',
+    envelope: { ...merging([sent], { writeId: writeOne }), removedIds: ['b'] },
+  });
+
+  assert.equal(result.applied, true);
+  assert.deepEqual(store.current.items.map((item) => item.id), ['a']);
+  assert.equal(
+    store.current.requestHash,
+    hashVisitRecommendationsRequest({ dossierId: 'dossier-1', items: store.current.items }),
+  );
+});
