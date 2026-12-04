@@ -43,6 +43,7 @@ class _Repository extends Fake implements DossierRepository {
     String id,
     List<VisitRecommendationItem> value, {
     bool forceSync = false,
+    Set<String> removedIds = const <String>{},
   }) async {
     saves.add(List.of(value));
     stored = value
