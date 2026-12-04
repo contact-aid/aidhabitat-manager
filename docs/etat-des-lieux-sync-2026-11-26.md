@@ -263,3 +263,20 @@ Branche `claude/sync-base-consolidee`, demande de fusion #137. **Non déployé.*
 - **Défaut trouvé pendant l'essai :** après la fusion, l'écran des préconisations gardait en mémoire la liste qu'il avait envoyée. Une saisie faite ensuite depuis cet écran aurait remis l'ancienne note. Corrigé : l'écran se recharge dès que le serveur renvoie une liste fusionnée, et tant qu'il ne l'a pas fait, chaque enregistrement est recalé sur cette liste. Vérifié sur le simulateur : la correction du web apparaît sans quitter l'écran.
 - Non essayé : la même préconisation modifiée des deux côtés (passage par l'archive) sur le staging, le vrai mode avion sur un iPad, et un second appareil réel à la place du script.
 - Le mot de passe Admin du staging a été remplacé le 04/12 (voir `tmp/staging-credentials.txt`, non versionné).
+
+### Essai en vrai mode avion (04/12/2026, iPad pro de Renan, staging)
+
+App de test (branche `claude/sync-base-consolidee`, build release pointé sur le
+staging) installée sur un iPad vierge.
+
+- iPad en mode avion : ajout d'une préconisation (« Barre d'appui coudée ») et
+  modification de la note de la préconisation 2.
+- Pendant la coupure : correction « web » de la note de la préconisation 1
+  (script, révision `906a753b…`).
+- Retour du Wi-Fi : le serveur finit à la révision `2367e9d4…` avec les quatre
+  préconisations, la note iPad, et les trois corrections web. `sync_archive` : 0
+  ligne (rien de perdu). L'écran de l'iPad affiche la correction web sans avoir
+  été quitté.
+
+Reste non joué sur le staging : la même préconisation modifiée des deux côtés
+(passage par l'archive).
