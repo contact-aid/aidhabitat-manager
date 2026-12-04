@@ -193,6 +193,26 @@ void main() {
     expect(row['sync_state'], 'pendingSync');
   });
 
+  test('la liste du serveur enregistrée prévient l\'écran ouvert, une seule '
+      'fois par changement', () async {
+    final notified = <String>[];
+    final subscription = VisitRecommendationsMergeTracker.instance.changes
+        .listen(notified.add);
+    addTearDown(subscription.cancel);
+    final remote = [
+      {'id': 'remote-1', 'wikiItemId': 'wiki-1', 'note': 'texte corrigé'},
+    ];
+
+    await repository.mergeRemoteVisitRecommendationsPayload('dossier-1', remote);
+    await Future<void>.delayed(Duration.zero);
+    expect(notified, ['dossier-1']);
+
+    // Même liste relue : rien à recharger.
+    await repository.mergeRemoteVisitRecommendationsPayload('dossier-1', remote);
+    await Future<void>.delayed(Duration.zero);
+    expect(notified, ['dossier-1']);
+  });
+
   test('une préconisation en conflit ne peut pas être écrasée', () async {
     final now = DateTime.now().toIso8601String();
     await db.insert('visit_recommendations', {
