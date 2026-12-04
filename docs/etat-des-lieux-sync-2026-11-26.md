@@ -368,3 +368,26 @@ Points encore ouverts :
 - la ligne de journal `[visit-recommendations] publish` n'apparaît pas dans les
   journaux du conteneur de staging ;
 - les versions ≤ 117 gardent l'ancien comportement (remplacement de la liste).
+
+### Relecture du serveur et dernier essai (04/12/2026)
+
+Relecture de `server/visitRecommendationsPublication.mjs` : neuf constats.
+Corrigés (commit `cd0cd6f2`) : un envoi relancé après fusion est de nouveau
+signalé comme fusionné ; un appareil qui fusionne ne supprime jamais par
+omission, même interrupteur de fusion éteint ; libellé de date indépendant de la
+version de Node ; détails de bibliothèque tenus à jour.
+
+Restent ouverts : versions ≤ 117 (remplacement de liste, propagé aux nouvelles
+versions) ; suppression ignorée si la révision de départ n'est plus connue
+(> 12 publications) ; texte des notes en clair dans les fichiers d'historique ;
+lignes d'archive en double possibles ; identifiant d'écriture réutilisé accepté.
+
+Essai iPad réel sur l'image `reco-merge-cd0cd6f2…` : mode avion, note complétée
+(« essaie 5 ») + préconisation ajoutée, même note modifiée côté web (14:00:35).
+Retour du Wi-Fi (14:01:16) : révision `2e13854d…`, quatre préconisations, note
+contenant les deux textes. La ligne de journal de publication apparaît bien.
+
+Signalement production (Coralie, build 117, dossier LEDEVIN, matin du 04/12) : à
+la génération du rapport, une préconisation retirée et une partie du texte de la
+précédente perdue. Non analysé : lecture des données de production non autorisée
+dans cette session.
