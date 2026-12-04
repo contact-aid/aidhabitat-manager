@@ -62,6 +62,21 @@ void main() {
     expect(plan.localItems[0]['updatedAt'], local.toIso8601String());
   });
 
+  test('a publication lists only hand-made deletions, never absent items', () {
+    Map<String, dynamic> plan(Set<String> removed) =>
+        planVisitRecommendationsPublication(
+          items: [item('a', 'a')],
+          hadPublishedItems: true,
+          hasPendingPublication: false,
+          remoteSnapshotExists: false,
+          writeId: '00000000-0000-4000-8000-000000000002',
+          removedIds: removed,
+        ).envelope!;
+    expect(plan(const {})['removedIds'], isEmpty);
+    // A deleted id that is back in the list is not a deletion any more.
+    expect(plan({'c', ' b ', 'a', ''})['removedIds'], ['b', 'c']);
+  });
+
   group('applyMergedVisitRecommendations', () {
     test('takes the web correction and the web addition', () {
       final sent = [item('a', 'a'), item('b', 'ajoutee hors ligne')];

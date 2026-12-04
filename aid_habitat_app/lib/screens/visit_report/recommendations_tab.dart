@@ -241,6 +241,8 @@ class _RecommendationsTabState extends State<RecommendationsTab>
     _loadGeneration += 1;
   }
 
+  final Set<String> _removedIds = <String>{};
+
   Future<void> _save() {
     final inFlight = _saveInFlight;
     if (inFlight != null) return inFlight;
@@ -256,10 +258,13 @@ class _RecommendationsTabState extends State<RecommendationsTab>
     try {
       while (_hasPendingSave) {
         final generation = _saveGeneration;
+        final removedIds = Set<String>.of(_removedIds);
         await widget.repository.saveVisitRecommendations(
           widget.dossier.id,
           _items,
+          removedIds: removedIds,
         );
+        _removedIds.removeAll(removedIds);
         if (_saveGeneration == generation) {
           _hasPendingSave = false;
         }
@@ -315,6 +320,9 @@ class _RecommendationsTabState extends State<RecommendationsTab>
 
   void _removeItem(int index) {
     if (index < 0 || index >= _items.length) return;
+    // Only a deletion made here, by hand, may remove the recommendation on
+    // the server: a list that merely lacks it never does.
+    _removedIds.add(_items[index].id);
     setState(() {
       _items = List.of(_items)..removeAt(index);
     });

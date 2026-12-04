@@ -603,17 +603,47 @@ test('merge: a removal applies only when nobody changed the recommendation meanw
   await publish({ dossierId: 'dossier-1', envelope: merging(start, { writeId: writeOne, expectedRevision: null }) });
   clock.now = '2026-12-03T11:00:00.000Z';
   // Web: corrects b, removes c.
-  await publish({ dossierId: 'dossier-1', envelope: merging([start[0], timed('b', 'b corrige', '2026-12-03T11:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  await publish({ dossierId: 'dossier-1', envelope: { ...merging([start[0], timed('b', 'b corrige', '2026-12-03T11:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }), removedIds: ['c'] } });
   archived.length = 0;
   clock.now = '2026-12-03T12:00:00.000Z';
   // iPad, from the first revision: removes a and b, leaves c untouched.
-  await publish({ dossierId: 'dossier-1', envelope: merging([start[2]], { writeId: writeThree, expectedRevision: writeOne }) });
+  await publish({ dossierId: 'dossier-1', envelope: { ...merging([start[2]], { writeId: writeThree, expectedRevision: writeOne }), removedIds: ['a', 'b'] } });
 
   // a: removed by the iPad, untouched on the web -> removed, kept in archive.
   // b: removed by the iPad but corrected on the web -> the correction stays.
   // c: removed on the web, untouched on the iPad -> stays removed.
   assert.deepEqual(notes(store), { b: 'b corrige' });
   assert.deepEqual(archived.map((entry) => [entry.id, entry.reason]), [['a', 'removed']]);
+});
+
+test('merge: a list that merely lacks recommendations never deletes them', async () => {
+  const clock = { now: '2026-12-03T09:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish, archived } = mergingPublisher(store, { clock });
+  const start = [timed('a', 'a', '2026-12-03T09:00:00.000Z'), timed('b', 'b', '2026-12-03T09:00:00.000Z'), timed('c', 'c', '2026-12-03T09:00:00.000Z')];
+  await publish({ dossierId: 'dossier-1', envelope: merging(start, { writeId: writeOne, expectedRevision: null }) });
+
+  // A device whose screen was empty (fresh install, list not loaded) adds one
+  // recommendation and publishes from the latest revision.
+  clock.now = '2026-12-03T10:00:00.000Z';
+  const same = await publish({ dossierId: 'dossier-1', envelope: merging([timed('n', 'nouvelle', '2026-12-03T10:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  assert.deepEqual(notes(store), { n: 'nouvelle', a: 'a', b: 'b', c: 'c' });
+  assert.equal(same.merged, true);
+  assert.equal(same.snapshot.items.length, 4);
+
+  // The same from an older revision.
+  clock.now = '2026-12-03T11:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('m', 'autre', '2026-12-03T11:00:00.000Z')], { writeId: writeThree, expectedRevision: writeOne }) });
+  assert.deepEqual(notes(store), { m: 'autre', n: 'nouvelle', a: 'a', b: 'b', c: 'c' });
+  assert.deepEqual(archived, []);
+
+  // A deletion made by hand, from the latest revision, does apply.
+  clock.now = '2026-12-03T12:00:00.000Z';
+  const kept = store.current.items.filter((item) => item.id !== 'b');
+  const removal = await publish({ dossierId: 'dossier-1', envelope: { ...merging(kept, { writeId: writeFour, expectedRevision: writeThree }), removedIds: ['b'] } });
+  assert.deepEqual(Object.keys(notes(store)).sort(), ['a', 'c', 'm', 'n']);
+  assert.equal(removal.merged, false);
+  assert.deepEqual(archived.map((entry) => [entry.id, entry.reason]), [['b', 'removed']]);
 });
 
 test('merge: a recommendation removed elsewhere reappears when this device changed it', async () => {
