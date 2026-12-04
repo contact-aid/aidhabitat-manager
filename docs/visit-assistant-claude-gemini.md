@@ -24,6 +24,30 @@ VISIT_ASSISTANT_ENABLED=true
 
 Puis **Deploy** : une variable n'est appliquée qu'au redémarrage du conteneur.
 
+## Parole → texte dédiée (Voxtral, Whisper) : `VISIT_STT_MODEL`
+
+Sans cette variable, rien ne change : Gemini transcrit l'audio par le chat.
+Avec elle, chaque bloc de 90 s part sur l'endpoint de transcription
+d'OpenRouter (`/api/v1/audio/transcriptions`), en français, sans prompt (rien à
+recracher sur un bloc silencieux), avec `zdr: true`, `data_collection: deny` et
+sans repli vers un autre fournisseur.
+
+| Modèle | Prix OpenRouter (déc. 2026) |
+|---|---|
+| `mistralai/voxtral-mini-transcribe-3-0` | ≈ 0,21 $ / heure |
+| `mistralai/voxtral-mini-transcribe` | ≈ 0,18 $ / heure |
+| `openai/whisper-large-v3-turbo` | ≈ 0,01 $ / heure |
+
+`VISIT_STT_DIARIZE=true` demande en plus les voix (`verbose_json`), si le
+modèle sait le faire ; sinon OpenRouter répond 400 et le bloc échoue. Les
+crédits de sous-titres que Whisper invente parfois sur du silence
+(« Sous-titres réalisés par la communauté d'Amara.org »…) sont retirés.
+
+Avant de choisir, `tools/compare-visit-stt.sh` rejoue des blocs de vraies
+visites déjà transcrites par OpenAI avec chaque modèle candidat (lecture seule,
+conteneur temporaire) et affiche écart de mots, nombres retrouvés, répétitions
+et coût par heure.
+
 ## Comportement
 
 - Claude Opus 5.5 réfléchit toujours ; l'effort par tâche règle la profondeur.
