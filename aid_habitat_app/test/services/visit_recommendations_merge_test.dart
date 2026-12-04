@@ -30,6 +30,38 @@ void main() {
     expect(plan.envelope!['merge'], isTrue);
   });
 
+  test('a publication sends edit times as absolute UTC instants', () {
+    final local = DateTime(2026, 12, 4, 12, 20, 40);
+    final plan = planVisitRecommendationsPublication(
+      items: [
+        {
+          'id': 'rec_1',
+          'wikiItemId': 'wiki-1',
+          'note': 'n',
+          'createdAt': local.toIso8601String(),
+          'updatedAt': local.toIso8601String(),
+        },
+        {
+          'id': 'rec_2',
+          'wikiItemId': 'wiki-2',
+          'note': 'n',
+          'updatedAt': '2026-12-04T11:21:10.342Z',
+        },
+      ],
+      hadPublishedItems: false,
+      hasPendingPublication: false,
+      remoteSnapshotExists: false,
+      writeId: '11111111-1111-4111-8111-111111111111',
+    );
+    final items = (plan.envelope!['items'] as List).cast<Map<String, dynamic>>();
+    expect(items[0]['updatedAt'], local.toUtc().toIso8601String());
+    expect(items[0]['createdAt'], local.toUtc().toIso8601String());
+    expect(items[0]['updatedAt'], endsWith('Z'));
+    expect(items[1]['updatedAt'], '2026-12-04T11:21:10.342Z');
+    // The local list keeps what the screen wrote.
+    expect(plan.localItems[0]['updatedAt'], local.toIso8601String());
+  });
+
   group('applyMergedVisitRecommendations', () {
     test('takes the web correction and the web addition', () {
       final sent = [item('a', 'a'), item('b', 'ajoutee hors ligne')];

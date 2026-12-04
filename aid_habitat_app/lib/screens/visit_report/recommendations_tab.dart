@@ -285,7 +285,7 @@ class _RecommendationsTabState extends State<RecommendationsTab>
   // ---------------------------------------------------------------------------
 
   Future<void> _addItem() async {
-    final now = DateTime.now().toIso8601String();
+    final now = DateTime.now().toUtc().toIso8601String();
     final id = 'rec_${DateTime.now().millisecondsSinceEpoch}_${_items.length}';
     final draft = VisitRecommendationItem(
       id: id,
@@ -303,7 +303,7 @@ class _RecommendationsTabState extends State<RecommendationsTab>
   void _updateItem(int index, VisitRecommendationItem updated) {
     if (index < 0 || index >= _items.length) return;
     final nextItem = updated.copyWith(
-      updatedAt: DateTime.now().toIso8601String(),
+      updatedAt: DateTime.now().toUtc().toIso8601String(),
     );
     setState(() {
       final next = List<VisitRecommendationItem>.from(_items);
@@ -435,7 +435,7 @@ class _RecommendationsTabState extends State<RecommendationsTab>
       // source vivante via wikiDescription. Les choix multi-description
       // restent une note dossier, car ils sont spécifiques à la visite.
       note: current.note.isNotEmpty ? current.note : prefillNote,
-      updatedAt: DateTime.now().toIso8601String(),
+      updatedAt: DateTime.now().toUtc().toIso8601String(),
     );
   }
 
