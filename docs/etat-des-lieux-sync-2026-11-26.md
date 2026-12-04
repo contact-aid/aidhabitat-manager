@@ -313,3 +313,23 @@ convertit les heures locales déjà enregistrées. À rejouer sur le staging.
 
 Staging : image `reco-merge-e17c6fbd…` déployée sur `aidhabitat-api-staging2`.
 Production inchangée (`926e44b`). À rejouer sur l'iPad réel.
+
+### Liste vide sur l'iPad : trois préconisations retirées à tort (04/12/2026)
+
+Après réinstallation de l'app de test, l'écran des préconisations de l'iPad
+était vide (cause non établie : données locales vidées par la réinstallation,
+ou liste non rechargée). Renan a ajouté une préconisation en mode avion ; au
+retour du réseau l'iPad a publié une liste d'un seul élément, et le serveur a
+traité les trois autres comme supprimées (archivées, raison `removed`). La
+quatrième a survécu parce qu'elle venait d'être modifiée côté web ; la fusion
+du texte de sa note a fonctionné.
+
+Correctif : une préconisation n'est retirée du serveur que si l'utilisateur
+l'a supprimée à la main. L'app envoie `removedIds` ; le serveur garde toute
+préconisation simplement absente de la liste reçue, y compris quand la
+révision correspond. Les anciennes versions (≤ 117) gardent leur comportement.
+
+Staging : image `reco-merge-8a001f51…`, les trois préconisations remises depuis
+l'archive (révision `20554843…`). Production inchangée (`926e44b`).
+
+Reste à établir : pourquoi l'écran était vide après la réinstallation.
