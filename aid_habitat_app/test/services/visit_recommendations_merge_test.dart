@@ -77,6 +77,24 @@ void main() {
     expect(plan({'c', ' b ', 'a', ''})['removedIds'], ['b', 'c']);
   });
 
+  test('a rebase never brings back a recommendation deleted by hand', () {
+    final tracker = VisitRecommendationsMergeTracker.instance..reset();
+    tracker.record(
+      dossierId: 'd',
+      sent: [item('a', 'a')],
+      returned: [item('a', 'a'), item('b', 'du serveur')],
+    );
+    expect(tracker.hasPending('d'), isTrue);
+    // The stale screen deletes b, which the server had added.
+    expect(
+      tracker.rebase('d', [item('a', 'a')], removedIds: {'b'}).map((i) => i['id']),
+      ['a'],
+    );
+    expect(tracker.rebase('d', [item('a', 'a')]).map((i) => i['id']), ['a', 'b']);
+    tracker.clear('d');
+    expect(tracker.hasPending('d'), isFalse);
+  });
+
   group('applyMergedVisitRecommendations', () {
     test('takes the web correction and the web addition', () {
       final sent = [item('a', 'a'), item('b', 'ajoutee hors ligne')];

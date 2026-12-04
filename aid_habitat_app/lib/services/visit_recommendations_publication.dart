@@ -251,6 +251,7 @@ List<Map<String, dynamic>> applyMergedVisitRecommendations({
   required List<Map<String, dynamic>> sent,
   required List<Map<String, dynamic>> returned,
   required List<Map<String, dynamic>> local,
+  Set<String> removedIds = const <String>{},
 }) {
   if (returned.any(_isDraft)) {
     throw const FormatException(
@@ -283,6 +284,9 @@ List<Map<String, dynamic>> applyMergedVisitRecommendations({
   for (final remote in _cloneItems(returned)) {
     final id = _itemId(remote);
     if (localIds.contains(id) || sentById.containsKey(id)) continue;
+    // Deleted by hand since: bringing it back would silently undo the
+    // deletion and cancel its publication.
+    if (removedIds.contains(id)) continue;
     result.add(remote);
   }
   return result;
@@ -328,16 +332,21 @@ class VisitRecommendationsMergeTracker {
   /// [items] as they must be saved: unchanged when no merge is pending.
   List<Map<String, dynamic>> rebase(
     String dossierId,
-    List<Map<String, dynamic>> items,
-  ) {
+    List<Map<String, dynamic>> items, {
+    Set<String> removedIds = const <String>{},
+  }) {
     final pending = _pending[dossierId];
     if (pending == null) return items;
     return applyMergedVisitRecommendations(
       sent: pending.sent,
       returned: pending.returned,
       local: items,
+      removedIds: removedIds,
     );
   }
+
+  /// Whether a merged answer is still waiting for the screen to reload.
+  bool hasPending(String dossierId) => _pending.containsKey(dossierId);
 
   void clear(String dossierId) => _pending.remove(dossierId);
 
