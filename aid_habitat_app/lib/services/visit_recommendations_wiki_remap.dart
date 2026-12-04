@@ -347,3 +347,128 @@ remapVisitRecommendationReferencesInTransaction(
     requiresManualResolution: requiresManualResolution,
   );
 }
+
+/// Clé `kv_store` qui retient l'identifiant définitif d'une fiche de
+/// bibliothèque créée hors ligne (`local_draft_*`).
+///
+/// Un écran ouvert avant la confirmation de la fiche garde l'ancien
+/// identifiant en mémoire. Sans cette trace, son prochain enregistrement
+/// réécrivait la préconisation avec un identifiant qui n'existe plus : elle
+/// redevenait « locale » et sortait pour toujours de la liste envoyée au
+/// serveur, donc du rapport, tout en restant affichée.
+const String wikiDraftAliasKeyPrefix = 'wiki_draft_alias:';
+
+bool _isLocalWikiDraftId(String id) =>
+    id.trim().toLowerCase().startsWith('local_draft_');
+
+/// Enregistre `ancien → définitif` dans la transaction qui confirme la fiche.
+Future<void> recordWikiDraftAliasInTransaction(
+  DatabaseExecutor txn,
+  String oldWikiItemId,
+  String newWikiItemId, {
+  DateTime Function()? clock,
+}) async {
+  final oldId = oldWikiItemId.trim();
+  final newId = newWikiItemId.trim();
+  if (!_isLocalWikiDraftId(oldId) ||
+      newId.isEmpty ||
+      _isLocalWikiDraftId(newId)) {
+    throw ArgumentError('Expected a local_draft_ source and a final wiki id');
+  }
+  await txn.insert('kv_store', {
+    'key': '$wikiDraftAliasKeyPrefix$oldId',
+    'value': newId,
+    'updated_at': (clock ?? DateTime.now)().toIso8601String(),
+  }, conflictAlgorithm: ConflictAlgorithm.replace);
+}
+
+/// Retourne, pour chaque identifiant `local_draft_*` déjà confirmé, son
+/// identifiant définitif. Les identifiants inconnus sont absents du résultat.
+Future<Map<String, String>> resolveWikiDraftAliases(
+  DatabaseExecutor db,
+  Iterable<String> wikiItemIds,
+) async {
+  final drafts = wikiItemIds
+      .map((id) => id.trim())
+      .where(_isLocalWikiDraftId)
+      .toSet()
+      .toList(growable: false);
+  if (drafts.isEmpty) return const <String, String>{};
+  final rows = await db.query(
+    'kv_store',
+    columns: const ['key', 'value'],
+    where: 'key IN (${List.filled(drafts.length, '?').join(', ')})',
+    whereArgs: [for (final id in drafts) '$wikiDraftAliasKeyPrefix$id'],
+  );
+  final aliases = <String, String>{};
+  for (final row in rows) {
+    final key = row['key'] as String;
+    final value = (row['value'] as String? ?? '').trim();
+    if (value.isEmpty || _isLocalWikiDraftId(value)) continue;
+    aliases[key.substring(wikiDraftAliasKeyPrefix.length)] = value;
+  }
+  return aliases;
+}
+
+/// Remplace dans [items] les identifiants de fiche provisoires déjà confirmés.
+///
+/// Sources, dans l'ordre : la trace `kv_store` laissée à la confirmation, puis
+/// la liste déjà enregistrée ([storedItems]) pour la même préconisation (même
+/// `id`), quand la fiche provisoire n'existe plus en local. Une fiche
+/// provisoire encore présente en local n'est jamais touchée.
+Future<List<Map<String, dynamic>>> canonicalizeWikiDraftReferences(
+  DatabaseExecutor db, {
+  required List<Map<String, dynamic>> items,
+  List<Map<String, dynamic>> storedItems = const [],
+}) async {
+  String wikiIdOf(Map<String, dynamic> item) =>
+      (item['wikiItemId']?.toString() ?? '').trim();
+
+  final draftIds = items
+      .map(wikiIdOf)
+      .where(_isLocalWikiDraftId)
+      .toSet()
+      .toList(growable: false);
+  if (draftIds.isEmpty) return items;
+
+  final aliases = Map<String, String>.from(
+    await resolveWikiDraftAliases(db, draftIds),
+  );
+  final unresolved = draftIds.where((id) => !aliases.containsKey(id)).toList();
+  if (unresolved.isNotEmpty && storedItems.isNotEmpty) {
+    final stillLocal = (await db.query(
+      'wiki_items',
+      columns: const ['id'],
+      where: 'id IN (${List.filled(unresolved.length, '?').join(', ')})',
+      whereArgs: unresolved,
+    )).map((row) => row['id'] as String).toSet();
+    final storedById = <String, String>{
+      for (final stored in storedItems)
+        if ((stored['id']?.toString() ?? '').isNotEmpty)
+          stored['id'].toString(): wikiIdOf(stored),
+    };
+    final candidates = <String, Set<String>>{};
+    for (final item in items) {
+      final draftId = wikiIdOf(item);
+      if (!unresolved.contains(draftId) || stillLocal.contains(draftId)) {
+        continue;
+      }
+      final storedWikiId = storedById[item['id']?.toString() ?? ''] ?? '';
+      if (storedWikiId.isEmpty || _isLocalWikiDraftId(storedWikiId)) continue;
+      candidates.putIfAbsent(draftId, () => <String>{}).add(storedWikiId);
+    }
+    for (final entry in candidates.entries) {
+      // Une seule cible possible, sinon on ne devine pas.
+      if (entry.value.length == 1) aliases[entry.key] = entry.value.single;
+    }
+  }
+  if (aliases.isEmpty) return items;
+
+  return items
+      .map((item) {
+        final target = aliases[wikiIdOf(item)];
+        if (target == null) return item;
+        return <String, dynamic>{...item, 'wikiItemId': target};
+      })
+      .toList(growable: false);
+}

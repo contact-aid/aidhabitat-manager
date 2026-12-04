@@ -4,6 +4,7 @@ import 'package:sqflite/sqflite.dart';
 
 import '../models/types.dart';
 import 'offline_vault.dart';
+import 'visit_recommendations_wiki_remap.dart';
 
 /// Applies and acknowledges exactly one HTTP response. The caller must NOT
 /// subsequently use the generic markCompleted path for this operation.
@@ -98,6 +99,11 @@ Future<bool> commitWikiSyncResponse({
         // unpublished intents here, using the SAME transaction. Never mutate
         // the content/writeId of an already running publication.
         await remapReferences(txn, localId, targetId);
+        // Garde la correspondance : un écran ouvert avant cette réponse
+        // peut encore réenregistrer l'identifiant provisoire.
+        if (localId.startsWith('local_draft_')) {
+          await recordWikiDraftAliasInTransaction(txn, localId, targetId);
+        }
         for (final next in following) {
           if (next['status'] == 'running') {
             throw StateError('Concurrent wiki worker during identity remap');
