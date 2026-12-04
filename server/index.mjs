@@ -25,6 +25,8 @@ import multer from 'multer';
 import { callNocoTool, closeMcpClient, requestConditionalNocodbRest, configureConditionalSyncTables } from './nocodbMcpClient.mjs';
 import { createConditionalRecordWriter, ConditionalWriteUncertainError, validateConditionalSchema } from './nocodbConditionalWrite.mjs';
 import { createGuardedMutation, SyncMutationError, SYNC_REVISION_FIELD } from './guardedMutation.mjs';
+import { createSyncArchive, SYNC_ARCHIVE_TABLE_NAME } from './syncArchive.mjs';
+import { createSyncArchiveRestorer, registerSyncArchiveRoutes } from './syncArchiveRoutes.mjs';
 import { createSyncRejectionLog } from './syncRejectionLog.mjs';
 import { createDatabaseValueComparator, toDatabaseDossierStatus } from './nocodbScalarValues.mjs';
 import { inspectLegacyRecovery, mappedDatabaseValueEquals } from './legacySyncRecovery.mjs';
@@ -99,6 +101,7 @@ import {
   VisitRecommendationsPublicationError,
   createNocodbVisitRecommendationsSnapshotStore,
   createVisitRecommendationsPublisher,
+  createVisitRecommendationsRevisionHistory,
 } from './visitRecommendationsPublication.mjs';
 
 dotenv.config({ path: '.env.local' });
@@ -134,6 +137,10 @@ const DOCUMENT_STORE_URL = dataFileUrl('documents-store.json');
 const NOTE_PAGES_STORE_URL = dataFileUrl('note-pages-store.json');
 const RETIREMENT_FUNDS_STORE_URL = dataFileUrl('retirement-funds.json');
 const VISIT_RECOMMENDATIONS_STORE_URL = dataFileUrl('visit-recommendations.json');
+const VISIT_RECOMMENDATIONS_HISTORY_DIR_URL = dataFileUrl('visit-recommendations-history/');
+// Merge of recommendation lists edited on two devices. Off by default:
+// deploying the code changes nothing until the flag is set to 1.
+const VISIT_RECOMMENDATIONS_MERGE_ENABLED = process.env.AIDHABITAT_RECOMMENDATIONS_MERGE === '1';
 const VISIT_RECOMMENDATIONS_TABLE_NAME = process.env.NOCODB_VISIT_RECOMMENDATIONS_TABLE_NAME || 'mobile_visit_recommendations';
 const VISIT_RECOMMENDATIONS_SNAPSHOT_TABLE_NAME = process.env.NOCODB_VISIT_RECOMMENDATIONS_SNAPSHOT_TABLE_NAME
   || 'mobile_visit_recommendation_snapshots';
@@ -516,7 +523,23 @@ const conditionalWriter = conditionalSyncEnabled ? createConditionalRecordWriter
   request: requestConditionalNocodbRest,
 }) : null;
 const serializeHousingMutation = createKeyedSerialExecutor();
+// Étape 1 du plan de synchronisation : copie des valeurs écrasées avant
+// écriture. Désactivée tant que AIDHABITAT_SYNC_ARCHIVE n'est pas à 1 ; une
+// fois activée, une archive impossible bloque l'écriture (réessai client).
+const syncArchive = createSyncArchive({
+  enabled: process.env.AIDHABITAT_SYNC_ARCHIVE === '1',
+  findTableId: async () => {
+    const tables = await callNocoTool('getTablesList');
+    const table = (Array.isArray(tables) ? tables : []).find((t) =>
+      String(t?.title || '').trim().toLowerCase() === SYNC_ARCHIVE_TABLE_NAME.toLowerCase());
+    return table ? String(table.id) : null;
+  },
+  createRecord: (tableId, fields) => createRecord(tableId, fields),
+  queryAll: (tableId, options) => queryAll(tableId, options),
+  updateRecord: (tableId, id, fields) => updateRecord(tableId, id, fields),
+});
 const guardedMutationOptions = {
+  archive: syncArchive,
   writer: conditionalWriter,
   readColumns: async (tableId) => {
     if (!conditionalTables.includes(tableId)) throw new SyncMutationError(400, 'SYNC_RECORD_INVALID');
@@ -571,6 +594,11 @@ async function applyConditionalSync(req, res, { tableId, record, fields, mapBase
     await mutate({ tableId, recordId: Number(record.id), fields,
       baseFields: await mapBaseline(guard.baseValues), writeId: guard.writeId,
       normalizeObserved, normalizeBaseline, canPromoteDefault,
+      actor: req.appUser?.email || req.appUser?.id || null,
+      dossierId: tableId === TABLES.dossiers ? field(record, 'uuid_source') || null
+        : field(record, 'dossier_id') || null,
+      beneficiaryId: tableId === TABLES.beneficiaires ? field(record, 'uuid_source') || null
+        : field(record, 'beneficiaire_id') || field(record, 'patient_id') || null,
       authorizeObserved: tableId === TABLES.dossiers
         ? (row) => canAccessDossierRecord(req.appUser, { id: String(record.id), fields: row })
         : undefined,
@@ -1623,6 +1651,24 @@ const readVisitRecommendationsStore = async () => {
     dossiers: store.dossiers && typeof store.dossiers === 'object' ? store.dossiers : {},
   };
 };
+
+// Fingerprints (ids and hashes, no content) of the latest revisions of each
+// dossier's recommendations. A merge reads them to know what a device started
+// from; without them it falls back to a merge that never removes anything.
+const visitRecommendationsHistoryUrl = (dossierId) => new URL(
+  `${crypto.createHash('sha256').update(String(dossierId)).digest('hex')}.json`,
+  VISIT_RECOMMENDATIONS_HISTORY_DIR_URL,
+);
+const visitRecommendationsRevisionHistory = createVisitRecommendationsRevisionHistory({
+  read: (dossierId) => readJsonStore(visitRecommendationsHistoryUrl(dossierId), null),
+  write: async (dossierId, payload) => {
+    const target = fileURLToPath(visitRecommendationsHistoryUrl(dossierId));
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
+    await fs.writeFile(temporary, JSON.stringify(payload));
+    await fs.rename(temporary, target);
+  },
+});
 
 const writeVisitRecommendationsStore = async (store) => {
   await writeJsonStore(VISIT_RECOMMENDATIONS_STORE_URL, {
@@ -4484,12 +4530,27 @@ const mapBeneficiaryUpdatesToFields = (updates, references) => {
 // Baselines describe independently stored columns, not a new form submission.
 // A legacy scalar can differ from occupant 1; projecting it into the JSON
 // baseline makes an unchanged server value look like a permanent conflict.
-const mapBeneficiaryBaselineToFields = (baseline, references) => ({
-  ...mapBeneficiaryUpdatesToFields(baseline, references),
-  ...(Array.isArray(baseline.occupants) ? {
-    occupants_json: mapBeneficiaryUpdatesToFields({ occupants: baseline.occupants }, references).occupants_json,
-  } : {}),
-});
+// The read contract only exposes a second occupant when one of these three
+// columns is filled. A known baseline list with fewer than two occupants
+// therefore proves they were empty: map them to null instead of dropping
+// them, otherwise the first entry of a second occupant (e.g. a birth date for
+// a household imported as "X et Y") is compared with an unknown baseline and
+// rejected forever. Other occupant-2 columns stay unknown.
+const SECOND_OCCUPANT_EXPOSURE_COLUMNS = ['prenom_occupant_2', 'nom_occupant_2', 'date_naissance_madame'];
+const mapBeneficiaryBaselineToFields = (baseline, references) => {
+  const fields = {
+    ...mapBeneficiaryUpdatesToFields(baseline, references),
+    ...(Array.isArray(baseline.occupants) ? {
+      occupants_json: mapBeneficiaryUpdatesToFields({ occupants: baseline.occupants }, references).occupants_json,
+    } : {}),
+  };
+  if (Array.isArray(baseline.occupants) && baseline.occupants.length < 2) {
+    for (const column of SECOND_OCCUPANT_EXPOSURE_COLUMNS) {
+      if (fields[column] === undefined) fields[column] = null;
+    }
+  }
+  return fields;
+};
 
 app.post('/api/auth/login', async (req, res, next) => {
   try {
@@ -7520,11 +7581,22 @@ app.patch('/api/beneficiaires/:patientId', requireAuth, async (req, res, next) =
         try { entries = JSON.parse(rawOccupants); } catch { return source; }
         if (!Array.isArray(entries) || entries.some(entry => !entry || typeof entry !== 'object')) return source;
         const normalized = JSON.parse(mapBeneficiaryUpdatesToFields({ occupants: entries }, references).occupants_json);
-        return { ...source, occupants_json: JSON.stringify(entries.map((entry, index) => {
-          const combined = { ...entry, ...normalized[index] };
-          if (combined.fiscalRevenue == null) delete combined.fiscalRevenue;
-          return combined;
-        })) };
+        // Once a list is stored, clients only ever receive that list: the
+        // legacy second-occupant columns are invisible to them. A leftover
+        // value there (e.g. an import that put a single woman's birth date
+        // in Madame's column) can be neither confirmed nor cleared by any
+        // client and blocked every later second-occupant entry. Compare
+        // those columns as the list shows them; the stored row is untouched.
+        const second = normalized[1];
+        return { ...source,
+          prenom_occupant_2: nullableString(second?.firstName ?? null),
+          nom_occupant_2: nullableString(second?.lastName ?? null),
+          date_naissance_madame: nullableString(second?.birthDate ?? null),
+          occupants_json: JSON.stringify(entries.map((entry, index) => {
+            const combined = { ...entry, ...normalized[index] };
+            if (combined.fiscalRevenue == null) delete combined.fiscalRevenue;
+            return combined;
+          })) };
       }
       const mappedRecord = { fields: source };
       return {
@@ -7629,7 +7701,35 @@ registerContextRoutes(app, { requireAuth, enabled: conditionalSyncEnabled,
   preferLocal: true,
   creationReady: conditionalCreatesReady,
   tableId: TABLES.contexteDeVie, writer: conditionalWriter, createRecord, queryAll,
-  ensureDossierRecord, canAccessDossierRecord, field });
+  ensureDossierRecord, canAccessDossierRecord, field, archive: syncArchive });
+
+if (conditionalWriter) {
+  registerSyncArchiveRoutes(app, {
+    requireAdmin,
+    archive: syncArchive,
+    restore: createSyncArchiveRestorer({
+      archive: syncArchive,
+      readRecord: guardedMutationOptions.readRecord,
+      writer: conditionalWriter,
+      contextTableId: TABLES.contexteDeVie,
+      allowedTableIds: conditionalTables,
+    }),
+    tableLabels: {
+      [TABLES.beneficiaires]: 'Bénéficiaire', [TABLES.logements]: 'Logement',
+      [TABLES.dossiers]: 'Dossier', [TABLES.contexteDeVie]: 'Contexte de vie',
+      [TABLES.mesuresAnthropometriques]: 'Mesures', [TABLES.observations]: 'Observations',
+      [TABLES.diagnosticSanitaires]: 'Salles de bain et WC',
+    },
+    describeBeneficiaries: async (ids) => {
+      const safe = ids.map((id) => String(id).replace(/[^\w:.-]/g, '')).filter(Boolean).slice(0, 100);
+      if (!safe.length) return {};
+      const rows = await queryAll(TABLES.beneficiaires, { fields: ['uuid_source', 'prenom', 'nom'],
+        where: safe.map((id) => `(uuid_source,eq,${id})`).join('~or') });
+      return Object.fromEntries(rows.map((row) => [field(row, 'uuid_source'),
+        [field(row, 'prenom'), field(row, 'nom')].filter(Boolean).join(' ').trim() || null]));
+    },
+  });
+}
 
 app.patch('/api/dossiers/:dossierId', requireAuth, async (req, res, next) => {
   try {
@@ -9436,6 +9536,26 @@ app.put('/api/observations/:dossierId', requireAuth, async (req, res, next) => {
   }
 });
 
+// Library details (title, image, tag) of each recommendation, as devices
+// expect them: the stored snapshot only keeps identities and authored text.
+const hydrateVisitRecommendationItems = (items, wikiLookup) => items.map((item) => {
+  const matchedWikiItem = resolveRecommendationWikiItem(item, wikiLookup);
+  if (!matchedWikiItem) {
+    return {
+      ...item,
+      wikiImageUrl: absoluteUrl(item?.wikiImageUrl),
+    };
+  }
+  return {
+    ...item,
+    wikiItemId: stringValue(matchedWikiItem.id),
+    wikiTitle: stringValue(matchedWikiItem.title),
+    wikiImageUrl: stringValue(matchedWikiItem.imageUrl),
+    wikiTag: stringValue(matchedWikiItem.tags?.[0] || item?.wikiTag),
+    wikiDescription: stringValue(matchedWikiItem.description),
+  };
+});
+
 app.get('/api/visit-recommendations/:dossierId', requireAuth, async (req, res, next) => {
   try {
     const dossierRecord = await ensureDossierRecord(req.params.dossierId);
@@ -9450,23 +9570,13 @@ app.get('/api/visit-recommendations/:dossierId', requireAuth, async (req, res, n
 
     const wikiItems = await loadWikiLibrary();
     const wikiLookup = buildWikiRecommendationLookup(wikiItems);
-    items = items.map((item) => {
-      const matchedWikiItem = resolveRecommendationWikiItem(item, wikiLookup);
-      if (!matchedWikiItem) {
-        return {
-          ...item,
-          wikiImageUrl: absoluteUrl(item?.wikiImageUrl),
-        };
-      }
-      return {
-        ...item,
-        wikiItemId: stringValue(matchedWikiItem.id),
-        wikiTitle: stringValue(matchedWikiItem.title),
-        wikiImageUrl: stringValue(matchedWikiItem.imageUrl),
-        wikiTag: stringValue(matchedWikiItem.tags?.[0] || item?.wikiTag),
-        wikiDescription: stringValue(matchedWikiItem.description),
-      };
-    });
+    items = hydrateVisitRecommendationItems(items, wikiLookup);
+    if (snapshot) {
+      // A device that reads this revision may later publish from it.
+      await visitRecommendationsRevisionHistory
+        .record(String(dossierId), snapshot.revision, snapshot.items)
+        .catch(() => {});
+    }
 
     res.json({
       success: true,
@@ -9476,6 +9586,7 @@ app.get('/api/visit-recommendations/:dossierId', requireAuth, async (req, res, n
         revision: snapshot?.revision ?? null,
         snapshotExists: snapshot != null,
         updatedAt: snapshot?.updatedAt ?? null,
+        serverTime: new Date().toISOString(),
       },
     });
   } catch (error) {
@@ -9496,19 +9607,64 @@ app.put('/api/visit-recommendations/:dossierId', requireAuth, async (req, res, n
     const dossierId = field(dossierRecord, 'uuid_source');
     const result = await createVisitRecommendationsPublisher({
       store: await getVisitRecommendationsSnapshotStore(),
+      // Builds that do not merge keep the behaviour they rely on: the list
+      // that arrives replaces the stored one.
       preferLocal: true,
+      // Lists edited on two devices are merged one recommendation at a time
+      // for builds that apply the returned list. Off unless the flag is set.
+      mergeConcurrent: VISIT_RECOMMENDATIONS_MERGE_ENABLED,
+      history: visitRecommendationsRevisionHistory,
+      // Every recommendation version that does not survive goes to the sync
+      // archive first (no-op while AIDHABITAT_SYNC_ARCHIVE is off).
+      archive: async (entries, context) => {
+        await syncArchive.record(entries.map((entry) => ({
+          field: `preconisation:${entry.id}`,
+          previous: { reason: entry.reason, item: entry.lost },
+          next: entry.kept,
+          baseKnown: context.baseKnown,
+        })), {
+          source: 'visit_recommendations',
+          tableId: VISIT_RECOMMENDATIONS_SNAPSHOT_TABLE_NAME,
+          recordId: context.recordId,
+          dossierId,
+          beneficiaryId: field(dossierRecord, 'beneficiaire_id')
+            || field(dossierRecord, 'patient_id') || null,
+          writeId: context.writeId,
+          actor: req.appUser?.email || req.appUser?.id || null,
+        });
+      },
       resolveWikiItem: async (wikiItemId) => resolveRecommendationWikiItem(
         { wikiItemId },
         wikiLookup,
       ),
     })({ dossierId, envelope: req.body });
 
+    // Counts and ids only (no note text): enough to follow one publication.
+    console.log('[visit-recommendations] publish', JSON.stringify({
+      dossierId,
+      from: req.body?.expectedRevision ?? null,
+      to: result.snapshot?.revision ?? null,
+      sent: Array.isArray(req.body?.items) ? req.body.items.length : null,
+      removedIds: Array.isArray(req.body?.removedIds) ? req.body.removedIds : null,
+      mergeAware: req.body?.merge === true,
+      kept: result.snapshot?.items?.length ?? null,
+      merged: Boolean(result.merged),
+      replay: Boolean(result.replay),
+    }));
+
     res.json({
       success: true,
       error: null,
       data: {
         ...result.snapshot,
+        // A merged list can hold recommendations this device never had: it
+        // gets the same library details as a read.
+        ...(result.merged
+          ? { items: hydrateVisitRecommendationItems(result.snapshot.items, wikiLookup) }
+          : {}),
+        merged: Boolean(result.merged),
         replay: result.replay,
+        serverTime: new Date().toISOString(),
       },
     });
   } catch (error) {
@@ -9516,6 +9672,7 @@ app.put('/api/visit-recommendations/:dossierId', requireAuth, async (req, res, n
       res.status(error.status).json({
         success: false,
         error: error.code,
+        serverTime: new Date().toISOString(),
         ...(error.observed ? { conflict: error.status === 409, remoteData: error.observed } : {}),
         ...(error.details ? { details: error.details } : {}),
       });

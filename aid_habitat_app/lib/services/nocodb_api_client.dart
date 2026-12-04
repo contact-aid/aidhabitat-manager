@@ -8,8 +8,10 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:flutter/foundation.dart' show kIsWeb;
 
+import '../models/sync_archive_entry.dart';
 import '../models/types.dart';
 import 'app_config.dart';
+import 'server_clock.dart';
 import 'document_repository.dart' show InlineDocumentBytes, InlineDocumentOrder;
 import 'note_repository.dart' show InlinePlanBytes;
 
@@ -1051,12 +1053,14 @@ class NocodbApiClient {
       };
     }
 
+    final requestStartedAt = DateTime.now();
     final response = await _client
         .get(
           Uri.parse('$_baseUrl/api/visit-recommendations/$dossierId'),
           headers: _headers,
         )
         .timeout(_defaultTimeout);
+    final responseReceivedAt = DateTime.now();
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw Exception(
@@ -1068,6 +1072,11 @@ class NocodbApiClient {
       throw Exception('Unexpected visit recommendations payload');
     }
     final data = (payload['data'] as Map?)?.cast<String, dynamic>() ?? const {};
+    ServerClock.instance.recordSample(
+      serverTimeIso: data['serverTime']?.toString(),
+      requestStartedAt: requestStartedAt,
+      responseReceivedAt: responseReceivedAt,
+    );
     final items = (data['items'] as List?) ?? const [];
     return <String, dynamic>{
       ...data,
@@ -1189,6 +1198,7 @@ class NocodbApiClient {
     }
     // Wrappé dans `_runWithTransientGuard` (cf. updateDossier) — les
     // ClientException "Load failed" iPad sont reclassées en transitoires.
+    final requestStartedAt = DateTime.now();
     final response = await _runWithTransientGuard(
       'Remote visit recommendations update',
       () => _client
@@ -1199,6 +1209,19 @@ class NocodbApiClient {
           )
           .timeout(const Duration(seconds: 60)),
     );
+    final responseReceivedAt = DateTime.now();
+    try {
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map) {
+        final data = decoded['data'];
+        ServerClock.instance.recordSample(
+          serverTimeIso: (data is Map ? data['serverTime'] : null)?.toString() ??
+              decoded['serverTime']?.toString(),
+          requestStartedAt: requestStartedAt,
+          responseReceivedAt: responseReceivedAt,
+        );
+      }
+    } catch (_) {}
     if (response.statusCode == 409 || response.statusCode == 428) {
       Map<String, dynamic>? remoteData;
       try {
@@ -2803,6 +2826,61 @@ class NocodbApiClient {
     if (response.statusCode != 204 && response.statusCode != 404) {
       throw Exception('Suppression impossible (${response.statusCode})');
     }
+  }
+
+  /// Valeurs archivées par le serveur avant écrasement (admin seulement).
+  /// Lève une exception lisible si l'archive n'est pas encore en service.
+  Future<List<SyncArchiveEntry>> fetchSyncArchive({int limit = 200}) async {
+    final response = await _client
+        .get(
+          Uri.parse('$_baseUrl/api/admin/sync-archive?limit=$limit'),
+          headers: _headers,
+        )
+        .timeout(_defaultTimeout);
+    if (response.statusCode == 503) {
+      throw Exception("L'archive n'est pas encore en service sur le serveur.");
+    }
+    if (response.statusCode == 403) {
+      throw Exception('Réservé aux administrateurs.');
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw Exception('Archive indisponible (${response.statusCode})');
+    }
+    final payload = jsonDecode(response.body) as Map<String, dynamic>;
+    final data = (payload['data'] as Map?)?.cast<String, dynamic>() ?? const {};
+    return ((data['entries'] as List?) ?? const [])
+        .whereType<Map>()
+        .map((item) => SyncArchiveEntry.fromJson(item.cast<String, dynamic>()))
+        .toList();
+  }
+
+  /// Remet en place une valeur archivée. Le serveur archive d'abord la
+  /// valeur qu'il remplace, la restauration reste donc réversible.
+  Future<void> restoreSyncArchiveEntry(String entryId) async {
+    final response = await _client
+        .post(
+          Uri.parse(
+            '$_baseUrl/api/admin/sync-archive/${_pathSegment(entryId)}/restore',
+          ),
+          headers: _headers,
+        )
+        .timeout(_defaultTimeout);
+    if (response.statusCode >= 200 && response.statusCode < 300) return;
+    final code = (() {
+      try {
+        return (jsonDecode(response.body) as Map)['error']?.toString();
+      } catch (_) {
+        return null;
+      }
+    })();
+    throw Exception(switch (code) {
+      'SYNC_ARCHIVE_ALREADY_RESTORED' => 'Cette valeur a déjà été restaurée.',
+      'SYNC_ARCHIVE_RESTORE_RETRY' =>
+        'La fiche vient de changer. Actualisez la liste puis réessayez.',
+      'SYNC_ARCHIVE_DISABLED' ||
+      'SYNC_ARCHIVE_UNAVAILABLE' => "L'archive n'est pas disponible pour le moment.",
+      _ => 'Restauration impossible (${response.statusCode}).',
+    });
   }
 
   Future<List<AdminAccessMember>> fetchAdminAccessMembers() async {
