@@ -31,8 +31,20 @@ exec 9>/run/aidhabitat-nocodb-backup.lock
 flock -n 9 || { echo "Une sauvegarde est déjà en cours." >&2; exit 1; }
 
 echo "== Sauvegarde NocoDB du $(date '+%d/%m/%Y %H:%M:%S') =="
-API="$(docker ps --format '{{.Names}}' | grep -i 'aidhabitat-api' | head -1)"
-[ -n "$API" ] || { echo "Conteneur API introuvable." >&2; exit 1; }
+# Plusieurs conteneurs API tournent sur ce serveur (production et staging).
+# On choisit celui dont la base NocoDB est la base attendue, jamais « le
+# premier de la liste » : le 04/12/2026, ce choix a sauvegardé le staging à la
+# place de la production.
+EXPECTED_BASE_ID="${EXPECTED_BASE_ID:-pskgbjythubfzv9}"
+API=""
+for candidate in $(docker ps --format '{{.Names}}' | grep -i 'aidhabitat-api'); do
+  if [ "$(docker exec "$candidate" printenv NOCODB_BASE_ID 2>/dev/null)" = "$EXPECTED_BASE_ID" ]; then
+    [ -z "$API" ] || { echo "Deux conteneurs API utilisent la base $EXPECTED_BASE_ID : sauvegarde annulée." >&2; exit 1; }
+    API="$candidate"
+  fi
+done
+[ -n "$API" ] || { echo "Aucun conteneur API n'utilise la base $EXPECTED_BASE_ID : sauvegarde annulée." >&2; exit 1; }
+echo "Conteneur API : $API (base $EXPECTED_BASE_ID)"
 for f in backup-nocodb.mjs nocodbBackupLib.mjs verify-nocodb-backup-stream.mjs; do
   [ -f "$TOOLS_DIR/$f" ] || { echo "Outil absent : $TOOLS_DIR/$f (envoyer d'abord les outils depuis le Mac)" >&2; exit 1; }
 done

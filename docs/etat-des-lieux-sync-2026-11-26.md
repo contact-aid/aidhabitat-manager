@@ -436,3 +436,14 @@ Origine : l'enquête LEDEVIN sur la 117 a montré qu'un écran web resté sur un
 - Tests : 3 nouveaux tests serveur, 1 test de service, 1 test d'écran. 620 tests serveur sur 620, 1 276 tests app (services et écrans) sur 1 276.
 - État : serveur déployé sur le **staging** seulement. La partie app demande un nouveau build (l'iPad de test de Renan est encore sur `9b012954`). Rien de cela n'est en production.
 - Le chemin « fiche de Bibliothèque tout juste créée » trouvé par l'enquête n'est pas traité ni testé sur cette branche.
+
+### Fiche de Bibliothèque tout juste créée, et relecture du code de l'app (04/12, soir)
+
+- **Chemin « fiche tout juste créée » : reproduit sur cette branche, puis corrigé.** Le test de l'enquête, repris dans `aid_habitat_app/test/services/recommendation_fresh_library_card_test.dart`, échouait ici aussi (8 préconisations envoyées au lieu de 9). Correction dans `saveVisitRecommendationsInTransaction` : quand l'écran renvoie une préconisation avec l'identifiant provisoire d'une fiche qui n'existe plus, alors que la liste enregistrée porte déjà l'identifiant définitif, l'identifiant définitif est gardé.
+- **Relecture du code de l'app de la fusion** (418 lignes modifiées depuis la version en production, 7 fichiers) :
+  - Corrigé : les heures de modification des préconisations utilisaient l'horloge de l'appareil, alors que l'heure de la liste utilisait l'horloge corrigée sur le serveur (`ServerClock`). Un iPad dont l'horloge retarde perdait à tort une comparaison. Les trois endroits de `recommendations_tab.dart` utilisent maintenant l'heure corrigée. Limite : après un redémarrage de l'app hors ligne, la correction repart de zéro jusqu'à la première réponse du serveur.
+  - Noté, non corrigé : si le serveur fusionne deux fois de suite avant que l'écran se recharge, seule la dernière réponse sert à recaler la sauvegarde suivante ; une préconisation ajoutée ailleurs peut disparaître de la liste locale jusqu'à la réponse suivante du serveur, qui la remet (le serveur ne la supprime pas). À reproduire par un test avant de décider.
+  - Rien d'autre relevé dans `visit_recommendations_publication.dart`, `sync_repository.dart`, `nocodb_sync_service.dart`, `nocodb_api_client.dart`, `server_clock.dart`.
+- Tests : 1 277 tests app (services et écrans) sur 1 277 ; serveur inchangé depuis `277dec04`.
+- État : changements d'app seulement, donc rien à déployer côté serveur. L'iPad de test de Renan est toujours sur le build `9b012954`. Rien en production.
+- Le script `tools/run-nocodb-backup-on-server.sh` corrigé (choix du conteneur par base) est enregistré dans ce commit.
