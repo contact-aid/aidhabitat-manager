@@ -79,7 +79,7 @@ const results = [];
 console.log('modèle | blocs réussis | écart de mots (WER) | nombres retrouvés | répétitions | $ / heure | s par bloc');
 for (const model of process.env.MODELS.split(/\s+/).filter(Boolean)) {
   const usage = [];
-  const env = { ...process.env, VISIT_STT_MODEL: model === 'gemini' ? '' : model, VISIT_STT_DIARIZE: process.env.DIARIZE || '' };
+  const env = { ...process.env, VISIT_STT_MODEL: model === 'gemini' ? 'none' : model, VISIT_STT_DIARIZE: process.env.DIARIZE || '' };
   const provider = createVisitProvider({ env, onUsage: u => usage.push(u) });
   const rows = [];
   let firstError = null;

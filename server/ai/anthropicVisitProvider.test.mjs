@@ -36,10 +36,10 @@ test('unsupported schema constraints are removed but field names and enums are k
     minimum: { type: 'integer' }, items: { type: 'array', items: { type: 'string', enum: ['a', 'b'] } } } });
 });
 
-test('with AI_PROVIDER=anthropic, audio goes to Gemini on OpenRouter and text or images to Claude', async () => {
+test('with AI_PROVIDER=anthropic and VISIT_STT_MODEL=none, audio goes to Gemini on OpenRouter and text or images to Claude', async () => {
   const openrouter = [];
   const claude = fakeClaude(() => claudeText('Seuil de 12 cm.'));
-  const provider = createVisitProvider({ env, anthropicClient: claude, fetchImpl: async (url, options) => {
+  const provider = createVisitProvider({ env: { ...env, VISIT_STT_MODEL: 'none' }, anthropicClient: claude, fetchImpl: async (url, options) => {
     openrouter.push({ url, body: JSON.parse(options.body), auth: options.headers.Authorization });
     return Response.json({ choices: [{ message: { content: JSON.stringify({ turns: [{ text: 'Le seuil fait 12 cm.', role: 'unknown', voice: 'unknown' }] }) }, finish_reason: 'stop' }] });
   } });

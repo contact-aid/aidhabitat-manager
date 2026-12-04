@@ -24,13 +24,23 @@ VISIT_ASSISTANT_ENABLED=true
 
 Puis **Deploy** : une variable n'est appliquée qu'au redémarrage du conteneur.
 
-## Parole → texte dédiée (Voxtral, Whisper) : `VISIT_STT_MODEL`
+## Parole → texte dédiée (Voxtral par défaut)
 
-Sans cette variable, rien ne change : Gemini transcrit l'audio par le chat.
-Avec elle, chaque bloc de 90 s part sur l'endpoint de transcription
-d'OpenRouter (`/api/v1/audio/transcriptions`), en français, sans prompt (rien à
+Avec `AI_PROVIDER=anthropic`, chaque bloc de 90 s part sur l'endpoint de
+transcription d'OpenRouter (`/api/v1/audio/transcriptions`) avec
+**Voxtral Mini Transcribe 3** (Mistral), en français, sans prompt (rien à
 recracher sur un bloc silencieux), avec `zdr: true`, `data_collection: deny` et
-sans repli vers un autre fournisseur.
+sans repli vers un autre fournisseur. Si cet endpoint échoue (hors crédits
+épuisés), le bloc est transcrit par Gemini comme avant, et le serveur journalise
+`Parole → texte indisponible, repli…`.
+
+Choix (déc. 2026, classement Artificial Analysis) : Voxtral Mini Transcribe 3
+fait 2,2 % d'erreurs de mots, contre 4,6 % pour Whisper large v3 turbo, pour
+environ 0,30 $ par visite d'1 h 30 (Whisper turbo : 0,02 $). Mistral est une
+société européenne, ce qui compte pour des données de santé.
+
+`VISIT_STT_MODEL=<modèle>` en choisit un autre ; `VISIT_STT_MODEL=none` revient à
+Gemini seul.
 
 | Modèle | Prix OpenRouter (déc. 2026) |
 |---|---|

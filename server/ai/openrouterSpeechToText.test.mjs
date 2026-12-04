@@ -54,15 +54,33 @@ test('usage is recorded with the cost and audio seconds, and provider bodies nev
   await assert.rejects(broke(Buffer.from('a')), e => e.providerQuota === true);
 });
 
-test('the visit provider uses the speech-to-text endpoint only when VISIT_STT_MODEL is set', async () => {
-  const urls = [];
+test('with Claude, audio goes to Voxtral by default, Gemini stays available as a fallback or on request', async t => {
+  const calls = [];
+  let sttFails = false, quota = false;
   const fetchImpl = async (u, options) => {
-    urls.push(u);
-    return u === OPENROUTER_STT_URL ? Response.json({ text: 'Texte.' })
-      : Response.json({ choices: [{ message: { content: JSON.stringify({ turns: [{ text: 'Texte.', role: 'unknown', voice: 'unknown' }] }) }, finish_reason: 'stop' }] });
+    calls.push({ url: u, model: JSON.parse(options.body).model });
+    if (u === OPENROUTER_STT_URL) {
+      if (quota) return Response.json({ error: { code: 'insufficient_quota' } }, { status: 429 });
+      return sttFails ? Response.json({ error: { message: 'no ZDR endpoint' } }, { status: 404 }) : Response.json({ text: 'Voxtral.' });
+    }
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ turns: [{ text: 'Gemini.', role: 'unknown', voice: 'unknown' }] }) }, finish_reason: 'stop' }] });
   };
+  t.mock.method(console, 'warn', () => {});
   const base = { AI_PROVIDER: 'anthropic', OPENROUTER_API_KEY: 'synthetic-key', ANTHROPIC_API_KEY: 'synthetic-key' };
-  await createVisitProvider({ env: base, fetchImpl, anthropicClient: {} }).transcribe(Buffer.from('a'));
-  await createVisitProvider({ env: { ...base, VISIT_STT_MODEL: 'mistralai/voxtral-mini-transcribe-3-0' }, fetchImpl, anthropicClient: {} }).transcribe(Buffer.from('a'));
-  assert.deepEqual(urls, ['https://openrouter.ai/api/v1/chat/completions', OPENROUTER_STT_URL]);
+  const make = env => createVisitProvider({ env: { ...base, ...env }, fetchImpl, anthropicClient: {} });
+  assert.equal((await make({}).transcribe(Buffer.from('a'))).text, 'Voxtral.');
+  assert.equal(calls.at(-1).model, 'mistralai/voxtral-mini-transcribe-3-0');
+  await make({ VISIT_STT_MODEL: 'openai/whisper-large-v3-turbo' }).transcribe(Buffer.from('a'));
+  assert.equal(calls.at(-1).model, 'openai/whisper-large-v3-turbo');
+  assert.equal((await make({ VISIT_STT_MODEL: 'none' }).transcribe(Buffer.from('a'))).text, 'Gemini.');
+  assert.equal(calls.at(-1).url, 'https://openrouter.ai/api/v1/chat/completions');
+  sttFails = true;
+  assert.equal((await make({}).transcribe(Buffer.from('a'))).text, 'Gemini.', 'a failing speech-to-text endpoint falls back to Gemini');
+  assert.deepEqual(calls.slice(-2).map(c => c.url), [OPENROUTER_STT_URL, 'https://openrouter.ai/api/v1/chat/completions']);
+  quota = true;
+  await assert.rejects(make({}).transcribe(Buffer.from('a')), e => e.providerQuota === true);
+  // Plain OpenRouter mode (no Claude) is unchanged unless a model is named.
+  calls.length = 0; quota = false; sttFails = false;
+  await createVisitProvider({ env: { OPENROUTER_API_KEY: 'k' }, fetchImpl }).transcribe(Buffer.from('a'));
+  assert.equal(calls[0].url, 'https://openrouter.ai/api/v1/chat/completions');
 });
