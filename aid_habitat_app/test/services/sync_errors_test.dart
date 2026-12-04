@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:async';
 import 'dart:io';
 
@@ -267,6 +268,66 @@ void main() {
         isNot(SessionTokenStatus.unreachable),
       );
       expect(SessionTokenStatus.valid, isNot(SessionTokenStatus.unreachable));
+    });
+  });
+
+  group('réponse hors API au retour du Wi-Fi', () {
+    test('page HTML d\'un portail captif → hors API', () {
+      final response = http.Response(
+        '<!DOCTYPE html><html><body>Connexion au Wi-Fi</body></html>',
+        200,
+        headers: {'content-type': 'text/html; charset=utf-8'},
+      );
+      expect(isForeignNetworkResponse(response), isTrue);
+    });
+
+    test('page HTML sans en-tête de type → hors API', () {
+      final response = http.Response('  <html><body>Login</body></html>', 200);
+      expect(isForeignNetworkResponse(response), isTrue);
+    });
+
+    test('redirection vers un portail → hors API', () {
+      final response = http.Response(
+        '',
+        302,
+        headers: {'location': 'http://portail.example/login'},
+      );
+      expect(isForeignNetworkResponse(response), isTrue);
+    });
+
+    test('réponse JSON de l\'API → normale', () {
+      final ok = http.Response(
+        '{"ok":true}',
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+      final conflict = http.Response(
+        '{"code":"SYNC_FIELD_CONFLICT"}',
+        409,
+        headers: {'content-type': 'application/json'},
+      );
+      expect(isForeignNetworkResponse(ok), isFalse);
+      expect(isForeignNetworkResponse(conflict), isFalse);
+    });
+
+    test('décodage JSON d\'une page HTML → transitoire', () {
+      Object? error;
+      try {
+        jsonDecode('<!DOCTYPE html><html><body>Portail</body></html>');
+      } catch (e) {
+        error = e;
+      }
+      expect(error, isA<FormatException>());
+      expect(isTransientErrorLike(error!), isTrue);
+    });
+
+    test('autre FormatException → reste un échec', () {
+      expect(
+        isTransientErrorLike(
+          const FormatException('Reçu de sauvegarde invalide.'),
+        ),
+        isFalse,
+      );
     });
   });
 }

@@ -201,12 +201,38 @@ String _noteDiagnosticSuffix(http.Response response) {
   return '${safeCode ? ' code=$code' : ''}${safeRequest ? ' requestId=$requestId' : ''}';
 }
 
+/// True quand la réponse ne vient manifestement pas de l'API : une page
+/// HTML (portail captif d'un Wi-Fi public, page d'erreur d'un proxy) ou
+/// une redirection vers un autre site. L'API ne renvoie jamais de HTML
+/// et ne redirige jamais ses routes.
+bool isForeignNetworkResponse(http.Response response) {
+  final status = response.statusCode;
+  if (status >= 300 && status < 400) return true;
+  final contentType = (response.headers['content-type'] ?? '').toLowerCase();
+  if (contentType.contains('text/html')) return true;
+  final head = response.body.trimLeft();
+  final prefix = head.length > 64 ? head.substring(0, 64) : head;
+  final lower = prefix.toLowerCase();
+  return lower.startsWith('<!doctype html') || lower.startsWith('<html');
+}
+
 Future<http.Response> _runWithTransientGuard(
   String context,
   Future<http.Response> Function() request,
 ) async {
   try {
     final response = await request();
+    if (isForeignNetworkResponse(response)) {
+      // Réseau Wi-Fi qui vient de revenir : un portail captif (hôtel,
+      // mairie, hôpital) ou un proxy répond à la place de l'API par une
+      // page HTML ou une redirection. Ce n'est pas un refus du serveur :
+      // l'opération reste en file et repart au prochain cycle, sans
+      // bandeau rouge.
+      throw TransientRemoteException(
+        '$context network error: réponse hors API (${response.statusCode})',
+        statusCode: response.statusCode,
+      );
+    }
     if (response.statusCode >= 500) {
       throw TransientRemoteException(
         '$context failed (${response.statusCode})'
