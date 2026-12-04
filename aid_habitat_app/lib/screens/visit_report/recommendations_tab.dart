@@ -270,6 +270,8 @@ class _RecommendationsTabState extends State<RecommendationsTab>
           _hasPendingSave = false;
         }
       }
+      // Lecture de confort : un échec ne doit pas faire échouer l'enregistrement.
+      await _adoptConfirmedWikiIds().catchError((_) {});
     } catch (_) {
       failed = true;
       rethrow;
@@ -287,6 +289,38 @@ class _RecommendationsTabState extends State<RecommendationsTab>
         unawaited(_load());
       }
     }
+  }
+
+  /// Une fiche créée dans la Bibliothèque porte un identifiant provisoire
+  /// (`local_draft_*`) jusqu'à la réponse du serveur. L'enregistrement le
+  /// remplace en base par l'identifiant définitif ; on reporte ce changement
+  /// sur les cartes affichées, sans toucher au texte en cours de saisie.
+  Future<void> _adoptConfirmedWikiIds() async {
+    bool isProvisional(VisitRecommendationItem item) =>
+        item.wikiItemId.trim().toLowerCase().startsWith('local_draft_');
+    if (!_items.any(isProvisional)) return;
+    final generation = _saveGeneration;
+    final stored = await widget.repository.fetchVisitRecommendations(
+      widget.dossier.id,
+    );
+    if (!mounted || generation != _saveGeneration) return;
+    final storedWikiIds = {
+      for (final item in stored) item.id: item.wikiItemId.trim(),
+    };
+    var changed = false;
+    final next = _items.map((item) {
+      if (!isProvisional(item)) return item;
+      final confirmed = storedWikiIds[item.id] ?? '';
+      if (confirmed.isEmpty ||
+          confirmed == item.wikiItemId.trim() ||
+          confirmed.toLowerCase().startsWith('local_draft_')) {
+        return item;
+      }
+      changed = true;
+      return item.copyWith(wikiItemId: confirmed);
+    }).toList();
+    if (!changed) return;
+    setState(() => _items = next);
   }
 
   Future<void> _flushPendingSave() async {

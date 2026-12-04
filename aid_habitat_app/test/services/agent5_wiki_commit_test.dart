@@ -253,7 +253,24 @@ void main() {
     expect((await db.query('wiki_items')).single['sync_state'], 'synced');
     expect((await db.query('sync_operations')).single['status'], 'completed');
     expect(remaps, ['$draft:remote-1']);
-    expect((await db.query('kv_store')).single['value'], 'remote-1');
+    expect(
+      (await db.query(
+        'kv_store',
+        where: 'key = ?',
+        whereArgs: ['synthetic-reference'],
+      )).single['value'],
+      'remote-1',
+    );
+    // La correspondance provisoire → définitif est gardée dans la même
+    // transaction que la confirmation.
+    expect(
+      (await db.query(
+        'kv_store',
+        where: 'key = ?',
+        whereArgs: ['wiki_draft_alias:$draft'],
+      )).single['value'],
+      'remote-1',
+    );
   });
 
   test(

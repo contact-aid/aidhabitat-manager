@@ -17,6 +17,7 @@ import 'collection_mutation_contract.dart';
 import 'context_sync_protocol.dart';
 import 'server_clock.dart';
 import 'visit_recommendations_publication.dart';
+import 'visit_recommendations_wiki_remap.dart';
 
 class SyncConflictReview {
   SyncConflictReview._({
@@ -4246,45 +4247,26 @@ class DossierRepository {
     // l'item bibliothèque.
     // A screen that has not reloaded since the server merged this list
     // still holds the old one: its save is rebased on the merged answer.
-    final itemsJson = VisitRecommendationsMergeTracker.instance.rebase(
+    final rebasedItems = VisitRecommendationsMergeTracker.instance.rebase(
       dossierId,
       items.map((e) => e.toJson()).toList(),
       removedIds: removedIds,
     );
-    // A library card created moments ago carries a provisional id until the
-    // server confirms it; the stored list is then switched to the final id,
-    // but a screen opened before still holds the provisional one. Saving it
-    // as it is would point the recommendation at a card that no longer
-    // exists and drop it from every later publication.
-    if (existing.isNotEmpty) {
-      final storedById = <String, Map<String, dynamic>>{
-        for (final item
-            in (jsonDecode(existing.first['items_json'] as String) as List)
-                .whereType<Map>())
-          (item['id']?.toString() ?? ''): item.cast<String, dynamic>(),
-      };
-      for (final item in itemsJson) {
-        final wikiId = (item['wikiItemId']?.toString() ?? '').trim();
-        if (!wikiId.toLowerCase().startsWith('local_draft_')) continue;
-        final storedWikiId =
-            (storedById[item['id']?.toString() ?? '']?['wikiItemId']
-                        ?.toString() ??
-                    '')
-                .trim();
-        if (storedWikiId.isEmpty ||
-            storedWikiId.toLowerCase().startsWith('local_draft_')) {
-          continue;
-        }
-        final stillProvisional = await txn.query(
-          'wiki_items',
-          columns: const ['id'],
-          where: 'id = ?',
-          whereArgs: [wikiId],
-          limit: 1,
-        );
-        if (stillProvisional.isEmpty) item['wikiItemId'] = storedWikiId;
-      }
-    }
+    // Un écran ouvert avant la confirmation d'une fiche de bibliothèque
+    // créée hors ligne garde l'identifiant provisoire `local_draft_*`.
+    // On le remplace par l'identifiant définitif, sinon la préconisation
+    // sortirait pour toujours de la liste envoyée (et du rapport).
+    final storedItems = existing.isEmpty
+        ? const <Map<String, dynamic>>[]
+        : (jsonDecode(existing.first['items_json'] as String) as List)
+              .whereType<Map>()
+              .map((item) => item.cast<String, dynamic>())
+              .toList(growable: false);
+    final itemsJson = await canonicalizeWikiDraftReferences(
+      txn,
+      items: rebasedItems,
+      storedItems: storedItems,
+    );
     final newItemsJsonString = jsonEncode(itemsJson);
 
     // Optimisation 2026-05-13 : diff avec la liste existante. Si le
