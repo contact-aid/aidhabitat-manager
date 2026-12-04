@@ -11,6 +11,7 @@ import 'sync_operation_ownership.dart';
 import 'sync_mutation.dart';
 import 'housing_visit_handoff.dart';
 import 'note_legacy_identity.dart';
+import 'visit_recommendations_publication.dart';
 
 const Set<String> _kReportPrerequisiteEntityTypes = {
   'dossier',
@@ -1479,21 +1480,63 @@ class SyncRepository {
     );
   }
 
+  /// Records the revision acknowledged by the server. When the server merged
+  /// the request with another device's edits ([mergedItems] is not null),
+  /// the merged list is brought into the local list in the same transaction,
+  /// so the next publication starts from what the server really holds.
   Future<void> storeVisitRecommendationsRemoteRevision({
     required String dossierId,
     required String revision,
+    List<Map<String, dynamic>>? sentItems,
+    List<Map<String, dynamic>>? mergedItems,
   }) async {
     final db = await _database.database;
-    await db.update(
-      'visit_recommendations',
-      {
+    await db.transaction((txn) async {
+      final values = <String, dynamic>{
         'remote_revision': revision,
         'remote_snapshot_exists': 1,
-        'updated_at': DateTime.now().toIso8601String(),
-      },
-      where: 'dossier_local_id = ?',
-      whereArgs: [dossierId],
-    );
+        // `updated_at` stays the real edit time of the list: bumping it to
+        // the acknowledgement time would make an old list look recent when
+        // it is compared with another device's edit.
+      };
+      if (mergedItems != null && sentItems != null) {
+        final rows = await txn.query(
+          'visit_recommendations',
+          columns: ['items_json'],
+          where: 'dossier_local_id = ?',
+          whereArgs: [dossierId],
+          limit: 1,
+        );
+        if (rows.length == 1) {
+          final local =
+              (jsonDecode(rows.single['items_json'] as String? ?? '[]') as List)
+                  .map((item) => (item as Map).cast<String, dynamic>())
+                  .toList();
+          values['items_json'] = jsonEncode(
+            applyMergedVisitRecommendations(
+              sent: sentItems,
+              returned: mergedItems,
+              local: local,
+            ),
+          );
+        }
+      }
+      await txn.update(
+        'visit_recommendations',
+        values,
+        where: 'dossier_local_id = ?',
+        whereArgs: [dossierId],
+      );
+    });
+    if (mergedItems != null && sentItems != null) {
+      // The open screen still holds the list it sent: its next save is
+      // rebased on the merged answer, and it is told to reload.
+      VisitRecommendationsMergeTracker.instance.record(
+        dossierId: dossierId,
+        sent: sentItems,
+        returned: mergedItems,
+      );
+    }
   }
 
   /// After a successful remote creation, store the remote IDs in the local

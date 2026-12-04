@@ -39,6 +39,8 @@ bash "$script_dir/test_safely.sh" \
   test/services/sync_engine_remote_session_test.dart \
   test/services/dossier_remote_context_merge_test.dart \
   test/services/dossier_remote_child_merge_test.dart \
+  test/services/visit_recommendations_merge_test.dart \
+  test/services/recommendation_fresh_library_card_test.dart \
   test/services/sync_errors_test.dart \
   test/services/sync_acknowledgement_test.dart \
   test/services/versioned_ack_transport_test.dart \

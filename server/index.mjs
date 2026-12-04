@@ -99,6 +99,7 @@ import {
   VisitRecommendationsPublicationError,
   createNocodbVisitRecommendationsSnapshotStore,
   createVisitRecommendationsPublisher,
+  createVisitRecommendationsRevisionHistory,
 } from './visitRecommendationsPublication.mjs';
 
 dotenv.config({ path: '.env.local' });
@@ -134,6 +135,10 @@ const DOCUMENT_STORE_URL = dataFileUrl('documents-store.json');
 const NOTE_PAGES_STORE_URL = dataFileUrl('note-pages-store.json');
 const RETIREMENT_FUNDS_STORE_URL = dataFileUrl('retirement-funds.json');
 const VISIT_RECOMMENDATIONS_STORE_URL = dataFileUrl('visit-recommendations.json');
+const VISIT_RECOMMENDATIONS_HISTORY_DIR_URL = dataFileUrl('visit-recommendations-history/');
+// Merge of recommendation lists edited on two devices. Off by default:
+// deploying the code changes nothing until the flag is set to 1.
+const VISIT_RECOMMENDATIONS_MERGE_ENABLED = process.env.AIDHABITAT_RECOMMENDATIONS_MERGE === '1';
 const VISIT_RECOMMENDATIONS_TABLE_NAME = process.env.NOCODB_VISIT_RECOMMENDATIONS_TABLE_NAME || 'mobile_visit_recommendations';
 const VISIT_RECOMMENDATIONS_SNAPSHOT_TABLE_NAME = process.env.NOCODB_VISIT_RECOMMENDATIONS_SNAPSHOT_TABLE_NAME
   || 'mobile_visit_recommendation_snapshots';
@@ -1623,6 +1628,24 @@ const readVisitRecommendationsStore = async () => {
     dossiers: store.dossiers && typeof store.dossiers === 'object' ? store.dossiers : {},
   };
 };
+
+// Fingerprints (ids and hashes, no content) of the latest revisions of each
+// dossier's recommendations. A merge reads them to know what a device started
+// from; without them it falls back to a merge that never removes anything.
+const visitRecommendationsHistoryUrl = (dossierId) => new URL(
+  `${crypto.createHash('sha256').update(String(dossierId)).digest('hex')}.json`,
+  VISIT_RECOMMENDATIONS_HISTORY_DIR_URL,
+);
+const visitRecommendationsRevisionHistory = createVisitRecommendationsRevisionHistory({
+  read: (dossierId) => readJsonStore(visitRecommendationsHistoryUrl(dossierId), null),
+  write: async (dossierId, payload) => {
+    const target = fileURLToPath(visitRecommendationsHistoryUrl(dossierId));
+    await fs.mkdir(path.dirname(target), { recursive: true });
+    const temporary = `${target}.${process.pid}.${Date.now()}.tmp`;
+    await fs.writeFile(temporary, JSON.stringify(payload));
+    await fs.rename(temporary, target);
+  },
+});
 
 const writeVisitRecommendationsStore = async (store) => {
   await writeJsonStore(VISIT_RECOMMENDATIONS_STORE_URL, {
@@ -9436,6 +9459,26 @@ app.put('/api/observations/:dossierId', requireAuth, async (req, res, next) => {
   }
 });
 
+// Library details (title, image, tag) of each recommendation, as devices
+// expect them: the stored snapshot only keeps identities and authored text.
+const hydrateVisitRecommendationItems = (items, wikiLookup) => items.map((item) => {
+  const matchedWikiItem = resolveRecommendationWikiItem(item, wikiLookup);
+  if (!matchedWikiItem) {
+    return {
+      ...item,
+      wikiImageUrl: absoluteUrl(item?.wikiImageUrl),
+    };
+  }
+  return {
+    ...item,
+    wikiItemId: stringValue(matchedWikiItem.id),
+    wikiTitle: stringValue(matchedWikiItem.title),
+    wikiImageUrl: stringValue(matchedWikiItem.imageUrl),
+    wikiTag: stringValue(matchedWikiItem.tags?.[0] || item?.wikiTag),
+    wikiDescription: stringValue(matchedWikiItem.description),
+  };
+});
+
 app.get('/api/visit-recommendations/:dossierId', requireAuth, async (req, res, next) => {
   try {
     const dossierRecord = await ensureDossierRecord(req.params.dossierId);
@@ -9450,23 +9493,13 @@ app.get('/api/visit-recommendations/:dossierId', requireAuth, async (req, res, n
 
     const wikiItems = await loadWikiLibrary();
     const wikiLookup = buildWikiRecommendationLookup(wikiItems);
-    items = items.map((item) => {
-      const matchedWikiItem = resolveRecommendationWikiItem(item, wikiLookup);
-      if (!matchedWikiItem) {
-        return {
-          ...item,
-          wikiImageUrl: absoluteUrl(item?.wikiImageUrl),
-        };
-      }
-      return {
-        ...item,
-        wikiItemId: stringValue(matchedWikiItem.id),
-        wikiTitle: stringValue(matchedWikiItem.title),
-        wikiImageUrl: stringValue(matchedWikiItem.imageUrl),
-        wikiTag: stringValue(matchedWikiItem.tags?.[0] || item?.wikiTag),
-        wikiDescription: stringValue(matchedWikiItem.description),
-      };
-    });
+    items = hydrateVisitRecommendationItems(items, wikiLookup);
+    if (snapshot) {
+      // A device that reads this revision may later publish from it.
+      await visitRecommendationsRevisionHistory
+        .record(String(dossierId), snapshot.revision, snapshot.items)
+        .catch(() => {});
+    }
 
     res.json({
       success: true,
@@ -9476,6 +9509,7 @@ app.get('/api/visit-recommendations/:dossierId', requireAuth, async (req, res, n
         revision: snapshot?.revision ?? null,
         snapshotExists: snapshot != null,
         updatedAt: snapshot?.updatedAt ?? null,
+        serverTime: new Date().toISOString(),
       },
     });
   } catch (error) {
@@ -9496,19 +9530,64 @@ app.put('/api/visit-recommendations/:dossierId', requireAuth, async (req, res, n
     const dossierId = field(dossierRecord, 'uuid_source');
     const result = await createVisitRecommendationsPublisher({
       store: await getVisitRecommendationsSnapshotStore(),
+      // Builds that do not merge keep the behaviour they rely on: the list
+      // that arrives replaces the stored one.
       preferLocal: true,
+      // Lists edited on two devices are merged one recommendation at a time
+      // for builds that apply the returned list. Off unless the flag is set.
+      mergeConcurrent: VISIT_RECOMMENDATIONS_MERGE_ENABLED,
+      history: visitRecommendationsRevisionHistory,
+      // Every recommendation version that does not survive goes to the sync
+      // archive first (no-op while AIDHABITAT_SYNC_ARCHIVE is off).
+      archive: async (entries, context) => {
+        await syncArchive.record(entries.map((entry) => ({
+          field: `preconisation:${entry.id}`,
+          previous: { reason: entry.reason, item: entry.lost },
+          next: entry.kept,
+          baseKnown: context.baseKnown,
+        })), {
+          source: 'visit_recommendations',
+          tableId: VISIT_RECOMMENDATIONS_SNAPSHOT_TABLE_NAME,
+          recordId: context.recordId,
+          dossierId,
+          beneficiaryId: field(dossierRecord, 'beneficiaire_id')
+            || field(dossierRecord, 'patient_id') || null,
+          writeId: context.writeId,
+          actor: req.appUser?.email || req.appUser?.id || null,
+        });
+      },
       resolveWikiItem: async (wikiItemId) => resolveRecommendationWikiItem(
         { wikiItemId },
         wikiLookup,
       ),
     })({ dossierId, envelope: req.body });
 
+    // Counts and ids only (no note text): enough to follow one publication.
+    console.log('[visit-recommendations] publish', JSON.stringify({
+      dossierId,
+      from: req.body?.expectedRevision ?? null,
+      to: result.snapshot?.revision ?? null,
+      sent: Array.isArray(req.body?.items) ? req.body.items.length : null,
+      removedIds: Array.isArray(req.body?.removedIds) ? req.body.removedIds : null,
+      mergeAware: req.body?.merge === true,
+      kept: result.snapshot?.items?.length ?? null,
+      merged: Boolean(result.merged),
+      replay: Boolean(result.replay),
+    }));
+
     res.json({
       success: true,
       error: null,
       data: {
         ...result.snapshot,
+        // A merged list can hold recommendations this device never had: it
+        // gets the same library details as a read.
+        ...(result.merged
+          ? { items: hydrateVisitRecommendationItems(result.snapshot.items, wikiLookup) }
+          : {}),
+        merged: Boolean(result.merged),
         replay: result.replay,
+        serverTime: new Date().toISOString(),
       },
     });
   } catch (error) {
@@ -9516,6 +9595,7 @@ app.put('/api/visit-recommendations/:dossierId', requireAuth, async (req, res, n
       res.status(error.status).json({
         success: false,
         error: error.code,
+        serverTime: new Date().toISOString(),
         ...(error.observed ? { conflict: error.status === 409, remoteData: error.observed } : {}),
         ...(error.details ? { details: error.details } : {}),
       });

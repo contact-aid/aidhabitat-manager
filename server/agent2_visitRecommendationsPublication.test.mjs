@@ -5,7 +5,11 @@ import {
   VisitRecommendationsPublicationError,
   createNocodbVisitRecommendationsSnapshotStore,
   createVisitRecommendationsPublisher,
+  createVisitRecommendationsRevisionHistory,
   hashVisitRecommendationsRequest,
+  mergeVisitRecommendationItems,
+  mergeVisitRecommendationNotes,
+  visitRecommendationItemFingerprint,
 } from './visitRecommendationsPublication.mjs';
 
 const revision = '00000000-0000-4000-8000-000000000001';
@@ -456,4 +460,380 @@ test('agent2 NocoDB read rejects content inconsistent with its stored hash', asy
     store.read('dossier-1'),
     errorCode('VISIT_RECOMMENDATIONS_SNAPSHOT_CORRUPT', 503),
   );
+});
+
+
+// ---------------------------------------------------------------------------
+// Merge of lists edited on two devices, one recommendation at a time.
+// ---------------------------------------------------------------------------
+
+const writeThree = '00000000-0000-4000-8000-000000000004';
+const writeFour = '00000000-0000-4000-8000-000000000005';
+
+const timed = (id, note, updatedAt) => ({ ...linkedItem(id), note, updatedAt });
+
+const memoryHistory = () => {
+  const files = new Map();
+  return createVisitRecommendationsRevisionHistory({
+    read: async (dossierId) => clone(files.get(dossierId) ?? null),
+    write: async (dossierId, payload) => { files.set(dossierId, clone(payload)); },
+  });
+};
+
+const mergingPublisher = (store, { clock, history = memoryHistory(), archived = [], archive } = {}) => ({
+  history,
+  archived,
+  publish: createVisitRecommendationsPublisher({
+    store,
+    resolveWikiItem: async (id) => ({ id, title: `Bibliotheque ${id}`, imageUrl: '', tags: ['Salle de bain'], description: '' }),
+    now: () => clock.now,
+    preferLocal: true,
+    mergeConcurrent: true,
+    history,
+    archive: archive ?? (async (entries, context) => { archived.push(...entries.map((entry) => ({ ...entry, context }))); }),
+  }),
+});
+
+const merging = (items, options) => ({ ...envelope(items, options), merge: true });
+const notes = (store) => Object.fromEntries(store.current.items.map((item) => [item.id, item.note]));
+
+test('merge: an addition on one device and a correction on the other are both kept', async () => {
+  const clock = { now: '2026-12-03T09:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish, archived } = mergingPublisher(store, { clock });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'depart', '2026-12-03T09:00:00.000Z')], { writeId: writeOne, expectedRevision: null }) });
+  clock.now = '2026-12-03T11:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'corrige sur le web', '2026-12-03T11:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  clock.now = '2026-12-03T12:00:00.000Z';
+  const result = await publish({ dossierId: 'dossier-1', envelope: merging([
+    timed('a', 'depart', '2026-12-03T09:00:00.000Z'),
+    timed('b', 'ajoutee hors ligne', '2026-12-03T10:00:00.000Z'),
+  ], { writeId: writeThree, expectedRevision: writeOne }) });
+
+  assert.equal(result.merged, true);
+  assert.deepEqual(notes(store), { a: 'corrige sur le web', b: 'ajoutee hors ligne' });
+  assert.deepEqual(archived, []);
+  assert.equal(store.current.requestHash, hashVisitRecommendationsRequest(store.current));
+});
+
+test('merge: a passage rewritten on both sides keeps both versions in the note, newer first', async () => {
+  const clock = { now: '2026-12-03T09:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish, archived } = mergingPublisher(store, { clock });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'depart', '2026-12-03T09:00:00.000Z')], { writeId: writeOne, expectedRevision: null }) });
+  clock.now = '2026-12-03T11:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'WEB 11h', '2026-12-03T11:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  clock.now = '2026-12-03T12:00:00.000Z';
+  const first = await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'IPAD 10h', '2026-12-03T10:00:00.000Z')], { writeId: writeThree, expectedRevision: writeOne }) });
+
+  const merged = 'WEB 11h\n\n— Autre version, modifiée le 03/12/2026 à 11:00 —\nIPAD 10h';
+  assert.deepEqual(notes(store), { a: merged });
+  assert.equal(first.snapshot.items[0].note, merged);
+  assert.equal(first.snapshot.items[0].updatedAt, '2026-12-03T12:00:00.000Z');
+  // Nothing left the note, and the older version is archived as a safety net.
+  assert.equal(archived.length, 1);
+  assert.equal(archived[0].reason, 'note_kept_both_versions');
+  assert.equal(archived[0].lost.note, 'IPAD 10h');
+  assert.equal(archived[0].kept.note, merged);
+
+  // The device applied the answer: publishing again changes nothing.
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', merged, '2026-12-03T12:00:00.000Z')], { writeId: writeFour, expectedRevision: writeThree }) });
+  assert.deepEqual(notes(store), { a: merged });
+  assert.equal(archived.length, 1);
+});
+
+test('merge: text added at the same place on both sides is kept from both, in edit order', async () => {
+  const clock = { now: '2026-12-03T09:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish, archived } = mergingPublisher(store, { clock });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'Barre a 80 cm.', '2026-12-03T09:00:00.000Z')], { writeId: writeOne, expectedRevision: null }) });
+  clock.now = '2026-12-03T14:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'Barre a 80 cm. [web]', '2026-12-03T14:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  clock.now = '2026-12-03T16:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'Barre a 80 cm. test iPad', '2026-12-03T13:00:00.000Z')], { writeId: writeThree, expectedRevision: writeOne }) });
+
+  assert.deepEqual(notes(store), { a: 'Barre a 80 cm. test iPad [web]' });
+  assert.equal(archived.length, 1);
+  assert.equal(archived[0].reason, 'note_combined');
+});
+
+test('merge: text added at different places on both sides is all kept', () => {
+  const base = new Map([['a', 'x']]);
+  base.notes = new Map([['a', 'Ligne un.\nLigne deux.']]);
+  const result = mergeVisitRecommendationItems({
+    base,
+    server: [timed('a', 'Ligne un, corrigee.\nLigne deux.', '2026-12-03T11:00:00.000Z')],
+    incoming: [timed('a', 'Ligne un.\nLigne deux. Ajout iPad.', '2026-12-03T10:00:00.000Z')],
+    now: '2026-12-03T12:00:00.000Z',
+  });
+  assert.equal(result.items[0].note, 'Ligne un, corrigee.\nLigne deux. Ajout iPad.');
+  assert.equal(result.archived[0].reason, 'note_combined');
+});
+
+test('merge: note merging never drops text, with or without a known starting text', () => {
+  assert.deepEqual(mergeVisitRecommendationNotes({ older: 'abc', newer: 'abc' }), { text: 'abc', mode: 'same' });
+  assert.equal(mergeVisitRecommendationNotes({ older: '', newer: 'abc' }).text, 'abc');
+  assert.equal(mergeVisitRecommendationNotes({ older: 'abc', newer: '   ' }).text, 'abc');
+  assert.equal(mergeVisitRecommendationNotes({ older: 'debut fin', newer: 'debut milieu fin' }).text, 'debut milieu fin');
+  // One side erased a sentence the other kept and extended: the text stays.
+  assert.equal(mergeVisitRecommendationNotes({ base: 'A. B.', older: 'A. B. C.', newer: 'A.' }).text.includes('C.'), true);
+  const both = mergeVisitRecommendationNotes({ base: 'rouge', older: 'vert', newer: 'bleu', olderItem: { updatedAt: 'pas une date' } });
+  assert.equal(both.mode, 'both_versions');
+  assert.equal(both.text, 'bleu\n\n— Autre version, non fusionnée —\nvert');
+});
+
+test('merge: short fields of a recommendation changed on both sides keep the later edit', () => {
+  const titled = (title, at) => ({ ...timed('a', 'note', at), customTitle: title });
+  const result = mergeVisitRecommendationItems({
+    server: [titled('titre web', '2026-12-03T14:00:00.000Z')],
+    incoming: [titled('titre iPad', '2026-12-03T15:00:00.000Z')],
+    now: '2026-12-03T16:00:00.000Z',
+  });
+  assert.equal(result.items[0].customTitle, 'titre iPad');
+  assert.equal(result.items[0].note, 'note');
+  assert.equal(result.archived[0].reason, 'older_server_edit');
+  assert.equal(result.archived[0].lost.customTitle, 'titre web');
+});
+
+test('merge: a removal applies only when nobody changed the recommendation meanwhile', async () => {
+  const clock = { now: '2026-12-03T09:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish, archived } = mergingPublisher(store, { clock });
+  const start = [timed('a', 'a', '2026-12-03T09:00:00.000Z'), timed('b', 'b', '2026-12-03T09:00:00.000Z'), timed('c', 'c', '2026-12-03T09:00:00.000Z')];
+  await publish({ dossierId: 'dossier-1', envelope: merging(start, { writeId: writeOne, expectedRevision: null }) });
+  clock.now = '2026-12-03T11:00:00.000Z';
+  // Web: corrects b, removes c.
+  await publish({ dossierId: 'dossier-1', envelope: { ...merging([start[0], timed('b', 'b corrige', '2026-12-03T11:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }), removedIds: ['c'] } });
+  archived.length = 0;
+  clock.now = '2026-12-03T12:00:00.000Z';
+  // iPad, from the first revision: removes a and b, leaves c untouched.
+  await publish({ dossierId: 'dossier-1', envelope: { ...merging([start[2]], { writeId: writeThree, expectedRevision: writeOne }), removedIds: ['a', 'b'] } });
+
+  // a: removed by the iPad, untouched on the web -> removed, kept in archive.
+  // b: removed by the iPad but corrected on the web -> the correction stays.
+  // c: removed on the web, untouched on the iPad -> stays removed.
+  assert.deepEqual(notes(store), { b: 'b corrige' });
+  assert.deepEqual(archived.map((entry) => [entry.id, entry.reason]), [['a', 'removed']]);
+});
+
+test('merge: a list that merely lacks recommendations never deletes them', async () => {
+  const clock = { now: '2026-12-03T09:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish, archived } = mergingPublisher(store, { clock });
+  const start = [timed('a', 'a', '2026-12-03T09:00:00.000Z'), timed('b', 'b', '2026-12-03T09:00:00.000Z'), timed('c', 'c', '2026-12-03T09:00:00.000Z')];
+  await publish({ dossierId: 'dossier-1', envelope: merging(start, { writeId: writeOne, expectedRevision: null }) });
+
+  // A device whose screen was empty (fresh install, list not loaded) adds one
+  // recommendation and publishes from the latest revision.
+  clock.now = '2026-12-03T10:00:00.000Z';
+  const same = await publish({ dossierId: 'dossier-1', envelope: merging([timed('n', 'nouvelle', '2026-12-03T10:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  assert.deepEqual(notes(store), { n: 'nouvelle', a: 'a', b: 'b', c: 'c' });
+  assert.equal(same.merged, true);
+  assert.equal(same.snapshot.items.length, 4);
+
+  // The same from an older revision.
+  clock.now = '2026-12-03T11:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('m', 'autre', '2026-12-03T11:00:00.000Z')], { writeId: writeThree, expectedRevision: writeOne }) });
+  assert.deepEqual(notes(store), { m: 'autre', n: 'nouvelle', a: 'a', b: 'b', c: 'c' });
+  assert.deepEqual(archived, []);
+
+  // A deletion made by hand, from the latest revision, does apply.
+  clock.now = '2026-12-03T12:00:00.000Z';
+  const kept = store.current.items.filter((item) => item.id !== 'b');
+  const removal = await publish({ dossierId: 'dossier-1', envelope: { ...merging(kept, { writeId: writeFour, expectedRevision: writeThree }), removedIds: ['b'] } });
+  assert.deepEqual(Object.keys(notes(store)).sort(), ['a', 'c', 'm', 'n']);
+  assert.equal(removal.merged, false);
+  assert.deepEqual(archived.map((entry) => [entry.id, entry.reason]), [['b', 'removed']]);
+});
+
+test('merge: retrying a merged write tells the device again that the list was merged', async () => {
+  const clock = { now: '2026-12-03T09:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish } = mergingPublisher(store, { clock });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'a', '2026-12-03T09:00:00.000Z')], { writeId: writeOne, expectedRevision: null }) });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'a', '2026-12-03T09:00:00.000Z'), timed('b', 'b', '2026-12-03T09:30:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  const stale = merging([timed('a', 'a', '2026-12-03T09:00:00.000Z'), timed('c', 'c', '2026-12-03T10:00:00.000Z')], { writeId: writeThree, expectedRevision: writeOne });
+  const first = await publish({ dossierId: 'dossier-1', envelope: stale });
+  const retry = await publish({ dossierId: 'dossier-1', envelope: stale });
+  assert.equal(first.merged, true);
+  assert.equal(retry.replay, true);
+  assert.equal(retry.merged, true);
+  assert.equal(retry.snapshot.items.length, 3);
+  // A plain replay is not flagged.
+  const plain = merging(store.current.items, { writeId: writeFour, expectedRevision: writeThree });
+  await publish({ dossierId: 'dossier-1', envelope: plain });
+  assert.equal((await publish({ dossierId: 'dossier-1', envelope: plain })).merged, false);
+});
+
+test('merge: a merging device never deletes by omission, even with the merge switch off', async () => {
+  const store = memoryStore(null);
+  const archived = [];
+  const publish = createVisitRecommendationsPublisher({
+    store,
+    resolveWikiItem: async (id) => ({ id, title: `Bibliotheque ${id}`, imageUrl: '', tags: ['Salle de bain'], description: '' }),
+    now: () => '2026-12-03T09:00:00.000Z',
+    preferLocal: true,
+    mergeConcurrent: false,
+    archive: async (entries) => { archived.push(...entries); },
+  });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'a', '2026-12-03T09:00:00.000Z'), timed('b', 'b', '2026-12-03T09:00:00.000Z')], { writeId: writeOne, expectedRevision: null }) });
+  const result = await publish({ dossierId: 'dossier-1', envelope: merging([timed('n', 'n', '2026-12-03T09:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  assert.deepEqual(notes(store), { n: 'n', a: 'a', b: 'b' });
+  assert.equal(result.merged, true);
+  assert.deepEqual(archived, []);
+  // Retrying that write is a replay, not a reused write id.
+  const retry = await publish({ dossierId: 'dossier-1', envelope: merging([timed('n', 'n', '2026-12-03T09:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  assert.equal(retry.replay, true);
+  assert.equal(retry.merged, true);
+});
+
+test('merge: a recommendation removed elsewhere reappears when this device changed it', async () => {
+  const clock = { now: '2026-12-03T09:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish } = mergingPublisher(store, { clock });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'a', '2026-12-03T09:00:00.000Z')], { writeId: writeOne, expectedRevision: null }) });
+  await publish({ dossierId: 'dossier-1', envelope: merging([], { writeId: writeTwo, expectedRevision: writeOne }) });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'a complete hors ligne', '2026-12-03T08:30:00.000Z')], { writeId: writeThree, expectedRevision: writeOne }) });
+  assert.deepEqual(notes(store), { a: 'a complete hors ligne' });
+});
+
+test('merge: without a known starting revision nothing is ever removed', async () => {
+  const clock = { now: '2026-12-03T12:00:00.000Z' };
+  const store = memoryStore(snapshot([{ ...storedItem('old'), updatedAt: '2026-12-03T08:00:00.000Z' }, storedItem('web-only')]));
+  const { publish, archived } = mergingPublisher(store, { clock });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('ipad-only', 'x', '2026-12-03T10:00:00.000Z')], {
+    writeId: writeOne, expectedRevision: writeFour }) });
+  assert.deepEqual(store.current.items.map((item) => item.id).sort(), ['ipad-only', 'old', 'web-only']);
+  assert.deepEqual(archived, []);
+});
+
+test('merge: an edit time ahead of the server clock cannot beat a real later edit', () => {
+  const titled = (title, at) => ({ ...timed('a', 'note', at), customTitle: title });
+  const incoming = [titled('horloge en avance', '2026-12-03T18:00:00.000Z')];
+  const tie = mergeVisitRecommendationItems({ server: [titled('serveur', '2026-12-03T12:00:00.000Z')], incoming, now: '2026-12-03T12:00:00.000Z' });
+  assert.equal(tie.items[0].customTitle, 'serveur');
+  const later = mergeVisitRecommendationItems({ server: [titled('serveur', '2026-12-03T11:59:00.000Z')], incoming, now: '2026-12-03T12:00:00.000Z' });
+  assert.equal(later.items[0].customTitle, 'horloge en avance');
+  assert.equal(later.archived[0].lost.customTitle, 'serveur');
+});
+
+test('merge: a build that does not merge still replaces the list, and what it had not seen is archived', async () => {
+  const clock = { now: '2026-12-03T12:00:00.000Z' };
+  const store = memoryStore(snapshot([storedItem('old'), storedItem('web-only')]));
+  const { publish, archived } = mergingPublisher(store, { clock });
+  const result = await publish({ dossierId: 'dossier-1', envelope: envelope([{ ...linkedItem('old'), note: 'ancienne app' }], {
+    writeId: writeOne, expectedRevision: writeFour }) });
+  assert.equal(Boolean(result.merged), false);
+  assert.deepEqual(notes(store), { old: 'ancienne app' });
+  assert.deepEqual(archived.map((entry) => [entry.id, entry.reason]).sort(),
+    [['old', 'replaced_unseen'], ['web-only', 'removed_unseen']]);
+  assert.equal(archived[0].context.baseKnown, false);
+});
+
+test('merge: nothing is written when the archive cannot be stored', async () => {
+  const clock = { now: '2026-12-03T12:00:00.000Z' };
+  const store = memoryStore(snapshot([{ ...storedItem('a'), note: 'serveur', updatedAt: '2026-12-03T11:00:00.000Z' }]));
+  const { publish } = mergingPublisher(store, { clock, archive: async () => { throw new Error('archive down'); } });
+  await assert.rejects(
+    publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'ipad', '2026-12-03T10:00:00.000Z')], { writeId: writeOne, expectedRevision: writeFour }) }),
+    errorCode('VISIT_RECOMMENDATIONS_ARCHIVE_FAILED', 503),
+  );
+  assert.equal(store.current.items[0].note, 'serveur');
+  assert.equal(store.compareAndSwapCalls, 0);
+});
+
+test('merge: replaying a merged write returns the merged list without writing again', async () => {
+  const clock = { now: '2026-12-03T12:00:00.000Z' };
+  const store = memoryStore(snapshot([storedItem('web-only')]));
+  const { publish } = mergingPublisher(store, { clock });
+  const request = { dossierId: 'dossier-1', envelope: merging([timed('ipad-only', 'x', '2026-12-03T10:00:00.000Z')], { writeId: writeOne, expectedRevision: writeFour }) };
+  await publish(request);
+  const calls = store.compareAndSwapCalls;
+  const replay = await publish(request);
+  assert.equal(replay.replay, true);
+  assert.deepEqual(replay.snapshot.items.map((item) => item.id).sort(), ['ipad-only', 'web-only']);
+  assert.equal(store.compareAndSwapCalls, calls);
+});
+
+test('merge: the revision history keeps fingerprints and note texts of the latest revisions only', async () => {
+  const files = new Map();
+  const history = createVisitRecommendationsRevisionHistory({
+    read: async (id) => clone(files.get(id) ?? null),
+    write: async (id, payload) => { files.set(id, clone(payload)); },
+    keep: 2,
+  });
+  await history.record('dossier-1', writeOne, [linkedItem('a')]);
+  await history.record('dossier-1', writeTwo, [linkedItem('a'), linkedItem('b')]);
+  await history.record('dossier-1', writeThree, []);
+  assert.equal(await history.read('dossier-1', writeOne), null);
+  assert.deepEqual([...(await history.read('dossier-1', writeTwo))], [
+    ['a', visitRecommendationItemFingerprint(linkedItem('a'))],
+    ['b', visitRecommendationItemFingerprint(linkedItem('b'))],
+  ]);
+  assert.equal((await history.read('dossier-1', writeTwo)).notes.get('a'), linkedItem('a').note);
+  assert.equal(JSON.stringify([...files.values()]).includes(writeOne), false);
+});
+
+// A web screen that was not refreshed re-saves the list it shows while saying
+// it starts from the latest revision (LEDEVIN, production, 2026-12-04).
+test('merge: a screen that was not refreshed cannot bring an older text back', async () => {
+  const clock = { now: '2026-12-04T10:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish, archived } = mergingPublisher(store, { clock });
+  const old = [timed('a', 'mesure 80 cm', '2026-12-04T10:00:00.000Z'), timed('b', 'barre', '2026-12-04T10:00:00.000Z')];
+  await publish({ dossierId: 'dossier-1', envelope: merging(old, { writeId: writeOne, expectedRevision: null }) });
+  clock.now = '2026-12-04T11:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([
+    timed('a', 'mesure 90 cm', '2026-12-04T11:00:00.000Z'), old[1],
+  ], { writeId: writeTwo, expectedRevision: writeOne }) });
+
+  // The stale screen still shows "80 cm"; the ergo edits the OTHER card.
+  clock.now = '2026-12-04T12:00:00.000Z';
+  const result = await publish({ dossierId: 'dossier-1', envelope: merging([
+    old[0], timed('b', 'barre coudee', '2026-12-04T12:00:00.000Z'),
+  ], { writeId: writeThree, expectedRevision: writeTwo }) });
+
+  assert.deepEqual(notes(store), { a: 'mesure 90 cm', b: 'barre coudee' });
+  assert.equal(result.merged, true, 'the device must apply the stored list');
+  assert.equal(result.snapshot.items[0].note, 'mesure 90 cm');
+  assert.deepEqual(archived.map((entry) => [entry.reason, entry.lost.note, entry.kept.note]),
+    [['stale_device_copy', 'mesure 80 cm', 'mesure 90 cm']]);
+});
+
+test('merge: going back to an earlier text on purpose still applies', async () => {
+  const clock = { now: '2026-12-04T10:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish, archived } = mergingPublisher(store, { clock });
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'mesure 80 cm', '2026-12-04T10:00:00.000Z')], { writeId: writeOne, expectedRevision: null }) });
+  clock.now = '2026-12-04T11:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'mesure 90 cm', '2026-12-04T11:00:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  clock.now = '2026-12-04T12:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'mesure 80 cm', '2026-12-04T12:00:00.000Z')], { writeId: writeThree, expectedRevision: writeTwo }) });
+
+  assert.deepEqual(notes(store), { a: 'mesure 80 cm' });
+  assert.deepEqual(archived, []);
+
+  // And the text just left ("90 cm") is not mistaken for the current one.
+  clock.now = '2026-12-04T13:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'mesure 80 cm', '2026-12-04T12:00:00.000Z')], { writeId: writeFour, expectedRevision: writeThree }) });
+  assert.deepEqual(notes(store), { a: 'mesure 80 cm' });
+  assert.deepEqual(archived, []);
+});
+
+test('merge: a stale copy arriving with an outdated revision is ignored too', async () => {
+  const clock = { now: '2026-12-04T10:00:00.000Z' };
+  const store = memoryStore(null);
+  const { publish, archived } = mergingPublisher(store, { clock });
+  const writeFive = '00000000-0000-4000-8000-000000000006';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'v1', '2026-12-04T10:00:00.000Z')], { writeId: writeOne, expectedRevision: null }) });
+  clock.now = '2026-12-04T10:30:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'v2', '2026-12-04T10:30:00.000Z')], { writeId: writeTwo, expectedRevision: writeOne }) });
+  clock.now = '2026-12-04T11:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'v3', '2026-12-04T11:00:00.000Z')], { writeId: writeThree, expectedRevision: writeTwo }) });
+  // A screen showing v1 claims to start from the v2 revision.
+  clock.now = '2026-12-04T12:00:00.000Z';
+  await publish({ dossierId: 'dossier-1', envelope: merging([timed('a', 'v1', '2026-12-04T10:00:00.000Z')], { writeId: writeFive, expectedRevision: writeTwo }) });
+
+  assert.deepEqual(notes(store), { a: 'v3' });
+  assert.deepEqual(archived.map((entry) => entry.reason), ['stale_device_copy']);
 });
