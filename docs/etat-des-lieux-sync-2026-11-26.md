@@ -280,3 +280,19 @@ staging) installée sur un iPad vierge.
 
 Reste non joué sur le staging : la même préconisation modifiée des deux côtés
 (passage par l'archive).
+
+### Même préconisation des deux côtés : défaut d'heure trouvé (04/12/2026)
+
+Essai sur l'iPad réel : note de la préconisation 1 modifiée en mode avion
+(≈ 11:20:40 UTC), puis modifiée « sur le web » (11:21:10 UTC). Attendu : le web
+gagne (plus récent). Obtenu : l'iPad a gagné ; la version web a bien été rangée
+dans `sync_archive` (1 ligne, raison `older_server_edit`), donc rien de perdu,
+mais le gagnant était le mauvais.
+
+Cause : l'écran écrivait l'heure de modification en heure locale sans fuseau
+(`2026-12-04T12:20:40`), que le serveur lisait comme du temps universel : un
+iPad en France paraissait 1 h (hiver) ou 2 h (été) plus récent qu'en réalité et
+gagnait toute comparaison contre une modification web de la dernière heure.
+
+Correctif (app seulement) : l'écran écrit l'heure en temps universel, et l'envoi
+convertit les heures locales déjà enregistrées. À rejouer sur le staging.

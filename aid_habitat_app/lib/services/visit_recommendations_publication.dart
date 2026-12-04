@@ -16,6 +16,34 @@ List<Map<String, dynamic>> _cloneItems(Iterable<Map<String, dynamic>> items) {
       .toList(growable: false);
 }
 
+/// Edit times are compared by the server across devices, so they must name an
+/// absolute instant. `DateTime.now().toIso8601String()` writes local time with
+/// no offset, which the server would read as UTC: a device in France would
+/// then look one or two hours newer than it is and win every comparison.
+/// Offset-less values are local times of this device and are converted here.
+String visitRecommendationUtcTimestamp(Object? value) {
+  final raw = value?.toString().trim() ?? '';
+  if (raw.isEmpty) return raw;
+  final parsed = DateTime.tryParse(raw);
+  if (parsed == null) return raw;
+  return parsed.toUtc().toIso8601String();
+}
+
+List<Map<String, dynamic>> _withUtcTimestamps(
+  Iterable<Map<String, dynamic>> items,
+) {
+  return _cloneItems(items)
+      .map((item) {
+        for (final key in const ['createdAt', 'updatedAt']) {
+          if (item[key] != null) {
+            item[key] = visitRecommendationUtcTimestamp(item[key]);
+          }
+        }
+        return item;
+      })
+      .toList(growable: false);
+}
+
 bool _isDraft(Map<String, dynamic> item) =>
     (item['wikiItemId']?.toString() ?? '').trim().isEmpty;
 
@@ -156,7 +184,7 @@ VisitRecommendationsPublicationPlan planVisitRecommendationsPublication({
       'protocolVersion': visitRecommendationsProtocolVersion,
       'writeId': normalizedWriteId,
       'expectedRevision': normalizedRevision,
-      'items': _cloneItems(publishedItems),
+      'items': _withUtcTimestamps(publishedItems),
       // This build applies the list returned by the server, so the server
       // may merge it with another device's edits instead of replacing.
       'merge': true,
