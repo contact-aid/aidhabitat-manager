@@ -360,6 +360,49 @@ void main() {
     },
   );
 
+  test('une suppression à la main reste dans l\'envoi en attente', () async {
+    await db.insert('visit_recommendations', {
+      'local_id': 'reco-local',
+      'dossier_local_id': 'dossier-1',
+      'items_json': jsonEncode([
+        {'id': 'published-1', 'wikiItemId': 'wiki-1', 'note': 'a'},
+        {'id': 'published-2', 'wikiItemId': 'wiki-2'},
+      ]),
+      'updated_at': '2026-11-26T09:00:00.000Z',
+      'sync_state': 'synced',
+    });
+    Future<List<dynamic>> removedIds() async {
+      final op = (await db.query('sync_operations')).single;
+      final payload =
+          jsonDecode(
+                await OfflineVault.instance.openString(
+                  op['payload_json']! as String,
+                ),
+              )
+              as Map<String, dynamic>;
+      return payload['envelope']['removedIds'] as List<dynamic>;
+    }
+
+    // Note modifiée, puis doublon supprimé à la main, puis note modifiée.
+    await repository.saveVisitRecommendations('dossier-1', const [
+      VisitRecommendationItem(id: 'published-1', wikiItemId: 'wiki-1', note: 'b'),
+      VisitRecommendationItem(id: 'published-2', wikiItemId: 'wiki-2'),
+    ]);
+    expect(await removedIds(), isEmpty);
+    await repository.saveVisitRecommendations(
+      'dossier-1',
+      const [
+        VisitRecommendationItem(id: 'published-1', wikiItemId: 'wiki-1', note: 'b'),
+      ],
+      removedIds: const {'published-2'},
+    );
+    expect(await removedIds(), ['published-2']);
+    await repository.saveVisitRecommendations('dossier-1', const [
+      VisitRecommendationItem(id: 'published-1', wikiItemId: 'wiki-1', note: 'c'),
+    ]);
+    expect(await removedIds(), ['published-2']);
+  });
+
   test("l'accusé de réception ne rajeunit pas l'heure de modification", () async {
     await db.insert('visit_recommendations', {
       'local_id': 'reco-local',
