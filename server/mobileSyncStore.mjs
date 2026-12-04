@@ -618,6 +618,9 @@ const buildDocumentPayload = (document, absoluteUrl, mode) => {
     updatedAt: document.updatedAt,
     remotePath: contentPath,
     publicUrl: absoluteUrl(contentPath),
+    // Lien Google Drive une fois le fichier rangé dans le dossier du client.
+    // La prévisualisation de l'app continue de passer par publicUrl.
+    ...(document.driveUrl ? { driveUrl: stringValue(document.driveUrl) } : {}),
   };
 };
 
@@ -1266,8 +1269,10 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
       clauses.push(`(dossier_id,eq,${JSON.stringify(String(filters.dossierId))})`);
     }
 
+    const withDrive = await driveColumnsReady();
     const records = await queryAll(documentsTableId, {
-      fields: ['uuid_source', 'beneficiaire_id', 'dossier_id', 'beneficiaire_prenom', 'beneficiaire_nom', 'beneficiaire_nom_complet', 'dossier_libelle', 'titre', 'nom_fichier', 'mime_type', 'tags_json', 'contenu_base64', 'created_at', 'updated_at', 'client_document_id'],
+      fields: ['uuid_source', 'beneficiaire_id', 'dossier_id', 'beneficiaire_prenom', 'beneficiaire_nom', 'beneficiaire_nom_complet', 'dossier_libelle', 'titre', 'nom_fichier', 'mime_type', 'tags_json', 'contenu_base64', 'created_at', 'updated_at', 'client_document_id',
+        ...(withDrive ? ['drive_url'] : [])],
       where: clauses.join('~and'),
     });
 
@@ -1296,6 +1301,7 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
           tags,
           createdAt,
           updatedAt,
+          driveUrl: withDrive ? stringValue(field(record, 'drive_url')) : '',
         };
       })
       .sort((a, b) => new Date(b.updatedAt || b.createdAt || 0).getTime() - new Date(a.updatedAt || a.createdAt || 0).getTime())

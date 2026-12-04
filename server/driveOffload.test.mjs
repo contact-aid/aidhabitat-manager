@@ -65,7 +65,7 @@ const baseDoc = (fields = {}) => ({
   },
 });
 
-const makeOffloader = (noco, drive, folders = { photos: 'PHOTOS', documents: 'DOCS', root: 'ROOT' }) =>
+const makeOffloader = (noco, drive, folders = { photos: 'PHOTOS', documents: 'DOCS', reports: 'DIAG', root: 'ROOT' }) =>
   createDriveOffloader({
     ...noco, documentsTableId: 'docs', documentChunksTableId: 'chunks', drive,
     resolveFolders: async () => folders, getDocumentFieldNames: async () => ALL_FIELDS,
@@ -119,6 +119,14 @@ test('un document modifié pendant l’envoi garde sa copie serveur', async () =
   const result = await makeOffloader(noco, drive).offloadDocument('doc-1');
   assert.equal(result.status, 'changed_during_upload');
   assert.notEqual(noco.tables.docs[0].fields.contenu_base64, '');
+});
+
+test('le rapport généré part dans « 2 - Diag et PFs »', async () => {
+  const noco = fakeNoco([baseDoc({ nom_fichier: 'rapport.pdf', mime_type: 'application/pdf', tags_json: '["Rapport"]' })]);
+  const result = await makeOffloader(noco, fakeDrive()).offloadDocument('doc-1');
+  assert.equal(result.status, 'offloaded');
+  assert.equal(result.folderId, 'DIAG');
+  assert.equal(noco.tables.docs[0].fields.drive_file_id, 'file1', 'le rapport reste listé dans l’app avec son lien');
 });
 
 test('morceaux incomplets, mandat, ou client sans Drive : on ne touche à rien', async () => {
@@ -175,6 +183,7 @@ test('dossiers Drive : lecture des URL Airtable de la fiche Client', async () =>
   assert.equal(airtableDossierRecordId('3f1c0c2e-uuid-local'), null);
   assert.equal(driveCategoryForDocument({ mimeType: 'image/heic' }), 'photos');
   assert.equal(driveCategoryForDocument({ mimeType: 'application/pdf' }), 'documents');
+  assert.equal(driveCategoryForDocument({ mimeType: 'application/pdf', tags: ['Rapport'] }), 'reports');
   assert.equal(pickDriveFolder({ photos: null, documents: 'D', root: 'R' }, 'photos'), 'R');
 
   const calls = [];
@@ -185,13 +194,14 @@ test('dossiers Drive : lecture des URL Airtable de la fiche Client', async () =>
       : { id: 'recCCCCCCCCCCCCCC', fields: {
         'URL 4 - Photos': 'https://drive.google.com/drive/folders/PHOTOS_FOLDER_1',
         'URL 1 - Documents': 'https://drive.google.com/drive/folders/DOCS_FOLDER_12',
+        'URL 2 - Diag et PFs': 'https://drive.google.com/drive/folders/DIAG_FOLDER_1',
       } };
     return new Response(JSON.stringify(body), { status: 200 });
   };
   const resolve = createDriveFolderResolver({ token: 't', fetchImpl });
   const folders = await resolve('airtable:recAAAAAAAAAAAAAA');
   assert.deepEqual(folders, { airtableClientRecordId: 'recCCCCCCCCCCCCCC',
-    photos: 'PHOTOS_FOLDER_1', documents: 'DOCS_FOLDER_12', root: null });
+    photos: 'PHOTOS_FOLDER_1', documents: 'DOCS_FOLDER_12', reports: 'DIAG_FOLDER_1', root: null });
   await resolve('airtable:recAAAAAAAAAAAAAA');
   assert.equal(calls.length, 2, 'deuxième appel servi par le cache');
   assert.equal(await resolve('local-uuid'), null);

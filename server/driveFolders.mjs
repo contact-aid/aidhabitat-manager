@@ -4,7 +4,8 @@
 // Le dossier Airtable pointe vers sa fiche Client (« No Client »), et la fiche
 // Client porte les liens Drive créés par le CRM :
 //   - « URL 4 - Photos »    → photos de l'app
-//   - « URL 1 - Documents » → autres documents (rapports, mandats, PDF…)
+//   - « URL 1 - Documents » → documents scannés sur place et autres fichiers
+//   - « URL 2 - Diag et PFs » → rapport de visite généré par l'app
 //   - « URL Drive »         → dossier racine du client (repli)
 //
 // Airtable reste en lecture seule ici : on ne fait que des GET.
@@ -15,6 +16,7 @@ import { extractDriveFolderId } from './googleDrive.mjs';
 export const DRIVE_CLIENT_FIELDS = Object.freeze({
   photos: 'URL 4 - Photos',
   documents: 'URL 1 - Documents',
+  reports: 'URL 2 - Diag et PFs',
   root: 'URL Drive',
 });
 
@@ -25,8 +27,14 @@ export const airtableDossierRecordId = (dossierId) => {
   return match ? match[1] : null;
 };
 
-/** Photo = image (JPG, PNG, HEIC…). Le reste va dans « Documents ». */
-export const driveCategoryForDocument = ({ mimeType = '', fileName = '' } = {}) => {
+/**
+ * Rapport (tag « Rapport ») → « 2 - Diag et PFs » ; photo (JPG, PNG, HEIC…)
+ * → « 4 - Photos » ; le reste (scans…) → « 1 - Documents ».
+ */
+export const driveCategoryForDocument = ({ mimeType = '', fileName = '', tags = [] } = {}) => {
+  if ((Array.isArray(tags) ? tags : []).some((tag) => String(tag).trim().toLowerCase() === 'rapport')) {
+    return 'reports';
+  }
   if (String(mimeType).toLowerCase().startsWith('image/')) return 'photos';
   if (/\.(jpe?g|png|heic|heif|webp|gif)$/i.test(String(fileName))) return 'photos';
   return 'documents';
@@ -69,7 +77,7 @@ export const createDriveFolderResolver = ({
   };
 
   /**
-   * Renvoie `{ photos, documents, root, airtableClientRecordId }` (IDs de
+   * Renvoie `{ photos, documents, reports, root, airtableClientRecordId }` (IDs de
    * dossiers Drive, null si absents) ou null si le dossier n'est pas relié
    * à une fiche Client Airtable.
    */
@@ -90,12 +98,13 @@ export const createDriveFolderResolver = ({
         airtableClientRecordId: clientId,
         photos: extractDriveFolderId(fields[DRIVE_CLIENT_FIELDS.photos]),
         documents: extractDriveFolderId(fields[DRIVE_CLIENT_FIELDS.documents]),
+        reports: extractDriveFolderId(fields[DRIVE_CLIENT_FIELDS.reports]),
         root: extractDriveFolderId(fields[DRIVE_CLIENT_FIELDS.root]),
       };
     }
     // Un client sans dossier Drive aujourd'hui peut en avoir un demain :
     // on ne garde l'absence en cache que peu de temps.
-    const hasFolder = Boolean(value && (value.photos || value.documents || value.root));
+    const hasFolder = Boolean(value && (value.photos || value.documents || value.reports || value.root));
     cache.set(dossierRecordId, { value, expiresAt: now() + (hasFolder ? cacheTtlMs : 60_000) });
     return value;
   };

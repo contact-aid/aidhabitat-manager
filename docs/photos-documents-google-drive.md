@@ -20,7 +20,12 @@ liée au dossier (`airtable:<recDossier>` → « No Client ») :
 | Type | Champ Airtable (fiche Client) | Repli |
 |---|---|---|
 | Photos (image/*) | `URL 4 - Photos` | `URL Drive` |
-| Autres documents (PDF, rapports…) | `URL 1 - Documents` | `URL Drive` |
+| Rapport de visite généré (tag « Rapport ») | `URL 2 - Diag et PFs` | `URL Drive` |
+| Documents scannés sur place et autres fichiers | `URL 1 - Documents` | `URL Drive` |
+
+Le rapport reste visible dans l'écran Documents de l'app ; la prévisualisation
+passe toujours par le lien de l'API (`publicUrl`), qui lit le fichier dans
+Drive. Le lien Drive est aussi renvoyé (`driveUrl`).
 
 Pas de dossier Drive sur la fiche, dossier créé dans l'app sans lien Airtable,
 ou mandat (`doc_mandat_*`) : le fichier reste dans NocoDB, comme avant.

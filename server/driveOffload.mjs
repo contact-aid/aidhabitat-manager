@@ -35,7 +35,7 @@ export const isDriveOffloadEnabled = (env = process.env) =>
 
 const READ_FIELDS = [
   'uuid_source', 'beneficiaire_id', 'dossier_id', 'client_document_id', 'titre',
-  'nom_fichier', 'mime_type', 'updated_at', 'contenu_base64',
+  'nom_fichier', 'mime_type', 'tags_json', 'updated_at', 'contenu_base64',
   ...DRIVE_DOCUMENT_FIELDS.map(([name]) => name),
 ];
 
@@ -112,7 +112,9 @@ export const createDriveOffloader = ({
       return { status: 'skipped_mandat' };
     }
 
-    const category = driveCategoryForDocument({ mimeType, fileName });
+    let tags = [];
+    try { tags = JSON.parse(str(field(record, 'tags_json')) || '[]'); } catch { tags = []; }
+    const category = driveCategoryForDocument({ mimeType, fileName, tags });
     const folders = await resolveFolders(str(field(record, 'dossier_id')));
     const folderId = pickDriveFolder(folders, category);
     if (!folderId) return { status: 'no_folder', dossierId: str(field(record, 'dossier_id')) };
