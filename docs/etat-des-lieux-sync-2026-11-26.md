@@ -391,3 +391,14 @@ Signalement production (Coralie, build 117, dossier LEDEVIN, matin du 04/12) : �
 la génération du rapport, une préconisation retirée et une partie du texte de la
 précédente perdue. Non analysé : lecture des données de production non autorisée
 dans cette session.
+
+### HELLIN : conflit « Bénéficiaire » sans champ à choisir, qui revient (04/12)
+
+- Signalé par Renan : depuis la veille de la visite, « Informations à vérifier » sur HELLIN, « 3 information(s) sans conflit », aucun champ proposé, et « Valider mes choix » ne le fait pas partir.
+- Journaux de production (lecture seule, accord de Renan) : 9 refus le 30/11 entre 11:11 et 11:21 UTC, tous sur `date_naissance_madame` (1 `SYNC_REMOTE_VALUES_REQUIRE_REVIEW`, puis 8 `SYNC_FIELD_CONFLICT`). Les journaux ne nomment pas le dossier.
+- Fiche de production (Id 155, lecture seule, sans afficher de date) : `occupants_json` contient 1 occupant, mais la colonne `date_naissance_madame` est remplie, avec la même date que `date_naissance_monsieur`. Les colonnes prénom et nom du 2ᵉ occupant sont vides.
+- Cause : dès qu'une liste d'occupants est enregistrée, l'app ne reçoit que la liste. La colonne « Madame » est donc invisible sur tous les appareils. Quand l'ergo ajoute un 2ᵉ occupant, le serveur compare son envoi à cette date cachée et refuse : d'abord « saisie annulée localement » (2ᵉ occupant sans date), puis « conflit » (2ᵉ occupant avec date). L'écran de comparaison, qui travaille sur la liste, ne voit aucune différence. Le correctif du 26/11 (foyer R.) supposait qu'une liste de moins de deux occupants prouve des colonnes vides ; c'est faux ici.
+- Origine de la date cachée : non vérifiée pour cette fiche. L'ancien import Airtable écrivait la date dans la colonne « Madame » quand la civilité était « Madame » ([server/airtableAdaptation.mjs](../server/airtableAdaptation.mjs)). Nombre d'autres fiches dans ce cas : non compté.
+- Correctif (commit `49dcf4f2`, branche `claude/sync-base-consolidee`) : quand une liste est enregistrée, les trois colonnes du 2ᵉ occupant (`prenom_occupant_2`, `nom_occupant_2`, `date_naissance_madame`) sont comparées telles que la liste les montre. La fiche enregistrée n'est pas modifiée par la comparaison. Test `server/beneficiaryHiddenSecondOccupantDate.test.mjs` : il échouait avant avec les deux mêmes refus qu'en production. 617 tests serveur sur 617.
+- Limite : quand une vraie date est saisie pour le 2ᵉ occupant, elle remplace la date cachée sans copie dans l'archive (personne ne pouvait la voir). Un 2ᵉ occupant ajouté sans date laisse la date cachée en place.
+- **Pas en production.** Après déploiement de l'API en production, toucher « Réessayer sans remplacer » sur HELLIN. Ne pas abandonner l'opération en attendant.
