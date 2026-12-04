@@ -4193,10 +4193,13 @@ class DossierRepository {
         .toList();
   }
 
+  /// [removedIds] are the recommendations the user deleted by hand since
+  /// the last save: only those may be removed on the server.
   Future<void> saveVisitRecommendations(
     String dossierId,
     List<VisitRecommendationItem> items, {
     bool forceSync = false,
+    Set<String> removedIds = const <String>{},
   }) async {
     final db = await _database.database;
     await db.transaction(
@@ -4205,6 +4208,7 @@ class DossierRepository {
         dossierId,
         items,
         forceSync: forceSync,
+        removedIds: removedIds,
       ),
     );
     SyncEngine().notify();
@@ -4216,6 +4220,7 @@ class DossierRepository {
     String dossierId,
     List<VisitRecommendationItem> items, {
     bool forceSync = false,
+    Set<String> removedIds = const <String>{},
   }) async {
     final now = DateTime.now().toIso8601String();
     // Real edit time of this list, on the server's clock. It is what decides
@@ -4263,7 +4268,7 @@ class DossierRepository {
     final row = existing.isEmpty ? null : existing.first;
     final queuedPublications = await txn.query(
       'sync_operations',
-      columns: const ['id'],
+      columns: const ['id', 'payload_json'],
       where: 'id = ? AND status IN (?, ?, ?, ?)',
       whereArgs: [
         opId,
@@ -4284,8 +4289,26 @@ class DossierRepository {
                     (item['wikiItemId'] as String? ?? '').trim().isNotEmpty,
               )
               .toList();
+    // Deletions already waiting in an unsent publication stay deletions.
+    final pendingRemovedIds = <String>{...removedIds};
+    for (final queued in queuedPublications) {
+      try {
+        final payload =
+            jsonDecode(
+                  await OfflineVault.instance.openString(
+                    queued['payload_json'] as String,
+                  ),
+                )
+                as Map<String, dynamic>;
+        final ids = (payload['envelope'] as Map?)?['removedIds'];
+        if (ids is List) pendingRemovedIds.addAll(ids.map((id) => '$id'));
+      } catch (_) {
+        // An unreadable pending payload only means no carried deletion.
+      }
+    }
     final plan = planVisitRecommendationsPublication(
       items: itemsJson,
+      removedIds: pendingRemovedIds,
       hadPublishedItems: previousLinkedItems.isNotEmpty,
       hasPendingPublication: queuedPublications.isNotEmpty,
       remoteSnapshotExists: row?['remote_snapshot_exists'] == 1,

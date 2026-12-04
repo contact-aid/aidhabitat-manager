@@ -156,6 +156,11 @@ export const validateVisitRecommendationsEnvelope = ({ dossierId, envelope }) =>
     // The device applies the list returned by the server, so the server may
     // answer with a merged list instead of the exact request.
     mergeAware: envelope.merge === true,
+    // Ids the user deleted by hand. A merging device never removes a
+    // recommendation by merely leaving it out of its list.
+    removedIds: Array.isArray(envelope.removedIds)
+      ? envelope.removedIds.map((id) => stringValue(id).trim()).filter(Boolean)
+      : [],
     requestHash: hashVisitRecommendationsRequest({
       dossierId: normalizedDossierId,
       items,
@@ -337,14 +342,17 @@ export const mergeVisitRecommendationNotes = ({ base = null, older, newer, older
  * [base] maps item id to its fingerprint in the revision the device started
  * from, or is null when that revision is no longer known. With a base:
  * - an item only one side changed takes that side's version;
- * - an item only one side removed is removed, unless the other side changed
- *   it meanwhile (a modification is never destroyed by a removal);
+ * - an item listed in [removedIds] (deleted by hand on the device) is
+ *   removed, unless the other side changed it meanwhile (a modification is
+ *   never destroyed by a removal); an item merely absent from the device's
+ *   list is always kept;
  * - an item both sides changed keeps the later edit (item `updatedAt`) for
  *   its short fields, and merges the two notes (mergeVisitRecommendationNotes).
  * Without a base nothing is ever removed, and differing items are decided by
  * edit time. Every version that does not survive is returned in `archived`.
  */
-export const mergeVisitRecommendationItems = ({ base = null, server, incoming, now }) => {
+export const mergeVisitRecommendationItems = ({ base = null, server, incoming, now, removedIds = [] }) => {
+  const removed = new Set(removedIds);
   const nowMs = Date.parse(stringValue(now));
   const serverItems = Array.isArray(server) ? server : [];
   const incomingItems = Array.isArray(incoming) ? incoming : [];
@@ -404,11 +412,13 @@ export const mergeVisitRecommendationItems = ({ base = null, server, incoming, n
     const id = itemId(theirs);
     if (incomingIds.has(id)) continue;
     const known = baseOf(id);
-    if (known !== undefined && visitRecommendationItemFingerprint(theirs) === known) {
-      // The device removed an item nobody changed meanwhile.
+    if (removed.has(id) && known !== undefined && visitRecommendationItemFingerprint(theirs) === known) {
+      // The user deleted an item nobody changed meanwhile.
       archived.push({ id, reason: 'removed', lost: theirs, kept: null });
       continue;
     }
+    // Merely absent from the device's list: an empty or partial local list
+    // (fresh install, list not downloaded yet) must never delete anything.
     items.push(theirs);
   }
 
@@ -517,7 +527,20 @@ export const createVisitRecommendationsPublisher = ({
       let nextItems = publishedItems;
       let lost;
       let merged = false;
-      if (revisionMatches) {
+      if (revisionMatches && canMerge && before) {
+        // Same revision: the device's edits apply as they are, but only its
+        // explicit deletions remove anything.
+        const outcome = mergeVisitRecommendationItems({
+          base: new Map(before.items.map((item) => [itemId(item), visitRecommendationItemFingerprint(item)])),
+          server: before.items,
+          incoming: publishedItems,
+          now: requestNow,
+          removedIds: mutation.removedIds,
+        });
+        nextItems = outcome.items;
+        lost = outcome.archived;
+        merged = nextItems.length !== publishedItems.length;
+      } else if (revisionMatches) {
         lost = lostVisitRecommendationItems(before?.items, publishedItems)
           .map((item) => ({ id: itemId(item), reason: 'removed', lost: item, kept: null }));
       } else if (!before) {
@@ -532,6 +555,7 @@ export const createVisitRecommendationsPublisher = ({
           server: before.items,
           incoming: publishedItems,
           now: requestNow,
+          removedIds: mutation.removedIds,
         });
         nextItems = outcome.items;
         lost = outcome.archived;

@@ -132,6 +132,7 @@ VisitRecommendationsPublicationPlan planVisitRecommendationsPublication({
   required bool remoteSnapshotExists,
   required String writeId,
   String? remoteRevision,
+  Set<String> removedIds = const <String>{},
 }) {
   final localItems = _cloneItems(items);
   final drafts = _cloneItems(localItems.where(_isLocalOnly));
@@ -188,6 +189,20 @@ VisitRecommendationsPublicationPlan planVisitRecommendationsPublication({
       // This build applies the list returned by the server, so the server
       // may merge it with another device's edits instead of replacing.
       'merge': true,
+      // Only what the user deleted by hand may be removed on the server. A
+      // list that merely lacks a recommendation (empty screen, list not
+      // downloaded yet) must never delete it.
+      'removedIds':
+          removedIds
+              .map((id) => id.trim())
+              .where(
+                (id) =>
+                    id.isNotEmpty &&
+                    !publishedItems.any((item) => _itemId(item) == id),
+              )
+              .toSet()
+              .toList()
+            ..sort(),
     },
   );
 }
