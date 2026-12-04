@@ -447,3 +447,31 @@ Origine : l'enquête LEDEVIN sur la 117 a montré qu'un écran web resté sur un
 - Tests : 1 277 tests app (services et écrans) sur 1 277 ; serveur inchangé depuis `277dec04`.
 - État : changements d'app seulement, donc rien à déployer côté serveur. L'iPad de test de Renan est toujours sur le build `9b012954`. Rien en production.
 - Le script `tools/run-nocodb-backup-on-server.sh` corrigé (choix du conteneur par base) est enregistré dans ce commit.
+
+## 04/12 soir — essais réels iPad (staging) : deux défauts trouvés et corrigés
+
+Essais en mode avion sur l'iPad de Renan contre le staging, avec une
+modification « web » simulée pendant le hors-ligne.
+
+- **Défaut serveur (prouvé, reproduit, corrigé — commit `6d97b188`)** : quand
+  une publication arrivait sur la bonne révision avec une suppression à la main
+  et rien de changé ailleurs, la liste enregistrée gardait les dates du serveur
+  mais l'empreinte (`request_hash`) de la demande. Si les dates étaient écrites
+  différemment (anciennes versions de l'app : dates sans fuseau), l'empreinte ne
+  correspondait plus à la ligne, que le serveur refusait ensuite de lire
+  (503 `VISIT_RECOMMENDATIONS_SNAPSHOT_CORRUPT`) en lecture comme en écriture,
+  jusqu'à la prochaine réécriture de la ligne. Vu dans le journal de l'iPad
+  (`update failed (503)` en boucle) et vérifié sur la ligne de test (deux
+  empreintes différentes). Non présent en production (code de la fusion).
+- **Défaut app (lu dans le code, testé, corrigé — même commit)** : « garder ma
+  version » après un refus du serveur reconstruisait la publication sans les
+  suppressions faites à la main ; le serveur rendait alors la préconisation
+  supprimée.
+- **Non expliqué avec certitude** : un essai où la préconisation supprimée hors
+  ligne est revenue sans aucune trace côté serveur. Le même enchaînement rejoué
+  après les deux corrections passe (suppression appliquée, note web conservée).
+- Une ligne déjà illisible n'est pas réparée par la correction : il faut la
+  réécrire. Aucune n'existe en production.
+- Pour lire le journal d'une app iPad en version finale : `idevicesyslog` fourni
+  avec Flutter (`bin/cache/artifacts/libimobiledevice`), copié avec ses
+  bibliothèques dans un dossier et lancé avec `DYLD_LIBRARY_PATH`.
