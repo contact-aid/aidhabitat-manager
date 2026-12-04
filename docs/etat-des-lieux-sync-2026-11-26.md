@@ -333,3 +333,21 @@ Staging : image `reco-merge-8a001f51…`, les trois préconisations remises depu
 l'archive (révision `20554843…`). Production inchangée (`926e44b`).
 
 Reste à établir : pourquoi l'écran était vide après la réinstallation.
+
+### Suppression annulée en silence par un écran périmé (04/12/2026)
+
+Constat sur l'iPad réel : une préconisation supprimée à la main disparaissait de
+l'écran mais restait sur le serveur, sans bandeau d'erreur ; au redémarrage de
+l'app elle réapparaissait. Cause : après une fusion, le rechargement de l'écran
+pouvait être annulé par une saisie en cours ; l'écran gardait son ancienne
+liste, et chaque enregistrement, recalé sur la réponse fusionnée, remettait la
+préconisation supprimée : enregistrement identique, donc rien n'était publié.
+
+Correctif (app) : le recalage respecte les suppressions faites à la main, et le
+rechargement annulé est relancé après l'enregistrement. Serveur : une ligne de
+journal par publication (identifiants et nombres, pas de texte).
+
+Vérifié sur l'iPad réel, en ligne : suppression du doublon → 4 préconisations
+sur le serveur (révision `eddc04bf…`), doublon archivé (raison `removed`).
+Reste à rejouer : la séquence complète en mode avion (note modifiée + suppression
++ modification web de la même note).
