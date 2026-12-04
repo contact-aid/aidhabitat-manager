@@ -9628,6 +9628,19 @@ app.put('/api/visit-recommendations/:dossierId', requireAuth, async (req, res, n
       ),
     })({ dossierId, envelope: req.body });
 
+    // Counts and ids only (no note text): enough to follow one publication.
+    console.log('[visit-recommendations] publish', JSON.stringify({
+      dossierId,
+      from: req.body?.expectedRevision ?? null,
+      to: result.snapshot?.revision ?? null,
+      sent: Array.isArray(req.body?.items) ? req.body.items.length : null,
+      removedIds: Array.isArray(req.body?.removedIds) ? req.body.removedIds : null,
+      mergeAware: req.body?.merge === true,
+      kept: result.snapshot?.items?.length ?? null,
+      merged: Boolean(result.merged),
+      replay: Boolean(result.replay),
+    }));
+
     res.json({
       success: true,
       error: null,

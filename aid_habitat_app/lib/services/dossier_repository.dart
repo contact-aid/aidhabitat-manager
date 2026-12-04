@@ -4241,6 +4241,7 @@ class DossierRepository {
     final itemsJson = VisitRecommendationsMergeTracker.instance.rebase(
       dossierId,
       items.map((e) => e.toJson()).toList(),
+      removedIds: removedIds,
     );
     final newItemsJsonString = jsonEncode(itemsJson);
 

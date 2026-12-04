@@ -276,6 +276,14 @@ class _RecommendationsTabState extends State<RecommendationsTab>
       _saveInFlight = null;
       if (!failed && _hasPendingSave) {
         unawaited(_save());
+      } else if (mounted &&
+          VisitRecommendationsMergeTracker.instance.hasPending(
+            widget.dossier.id,
+          )) {
+        // A reload asked after a server merge was cancelled by an edit made
+        // meanwhile: without it the screen keeps a list the device no longer
+        // has, and what the server added never shows.
+        unawaited(_load());
       }
     }
   }
