@@ -351,3 +351,20 @@ Vérifié sur l'iPad réel, en ligne : suppression du doublon → 4 préconisati
 sur le serveur (révision `eddc04bf…`), doublon archivé (raison `removed`).
 Reste à rejouer : la séquence complète en mode avion (note modifiée + suppression
 + modification web de la même note).
+
+### Séquence complète en mode avion réussie (04/12/2026, iPad réel, staging)
+
+iPad en mode avion (aucun envoi reçu par le serveur pendant la coupure) : note de
+« Abattant automatique » complétée (« essaie 4 »), « Barre d'appui coudée »
+supprimée à la main. Pendant la coupure : même note modifiée côté web (13:47:00).
+Retour du Wi-Fi (13:49:15) : révision `5a2c77d4…`, trois préconisations ; la note
+contient « essaie 4 » et la mention web ; la préconisation supprimée est archivée
+(`removed`), l'ancienne version de la note aussi (`note_combined`).
+
+Points encore ouverts :
+- écran vide constaté une fois après une réinstallation (non reproduit) ;
+- lors d'un essai précédent, une suppression faite hors ligne n'était pas dans
+  l'envoi (non expliqué ; non reproduit depuis le correctif) ;
+- la ligne de journal `[visit-recommendations] publish` n'apparaît pas dans les
+  journaux du conteneur de staging ;
+- les versions ≤ 117 gardent l'ancien comportement (remplacement de la liste).
