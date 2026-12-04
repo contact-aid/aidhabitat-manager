@@ -38,6 +38,7 @@
     "test:flutter": "bash aid_habitat_app/tool/test_safely.sh",
     "start": "node server/index.mjs",
     "nocodb:bootstrap-mobile-schema": "node scripts/bootstrapNocodbMobileSchema.mjs",
+    "drive:offload": "node tools/offload-documents-to-drive.mjs",
     "preview": "vite preview"
   },
   "dependencies": {
