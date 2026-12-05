@@ -52,6 +52,9 @@ test('usage is recorded with the cost and audio seconds, and provider bodies nev
   const broke = createSpeechToText({ apiKey: 'k', model: 'm',
     fetchImpl: async () => Response.json({ error: { code: 'insufficient_quota' } }, { status: 429 }) });
   await assert.rejects(broke(Buffer.from('a')), e => e.providerQuota === true);
+  const empty = createSpeechToText({ apiKey: 'k', model: 'm',
+    fetchImpl: async () => Response.json({ error: { message: 'would exceed your available credits' } }, { status: 402 }) });
+  await assert.rejects(empty(Buffer.from('a')), e => e.providerQuota === true);
 });
 
 test('with Claude, audio goes to Voxtral by default, Gemini stays available as a fallback or on request', async t => {

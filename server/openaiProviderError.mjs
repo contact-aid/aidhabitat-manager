@@ -7,6 +7,9 @@ export const PROVIDER_QUOTA_MESSAGE =
 const QUOTA_CODES = new Set(['insufficient_quota', 'credit_balance_exhausted']);
 
 export async function isProviderQuotaExhausted(response) {
+  // OpenRouter answers 402 Payment Required when the balance cannot cover
+  // the request: same situation as an exhausted OpenAI balance.
+  if (response?.status === 402) return true;
   if (response?.status !== 429) return false;
   try {
     const { error } = await response.clone().json();
