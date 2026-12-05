@@ -1,11 +1,14 @@
-// Ménage des anciens fichiers : envoie vers le Drive du dossier les photos et
-// documents encore stockés dans NocoDB, puis libère la copie serveur.
+// Copie vers le Drive du dossier les photos et documents encore stockés
+// uniquement dans NocoDB. Par défaut la copie serveur est GARDÉE (phase
+// parallèle). `--purge` ne sert qu'à la bascule finale.
 //
 // Usage :
 //   node tools/offload-documents-to-drive.mjs              # simulation (rien n'est modifié)
-//   node tools/offload-documents-to-drive.mjs --limit 20   # simulation sur 20 documents
 //   node tools/offload-documents-to-drive.mjs --apply --limit 20
-//                                                          # envoi réel sur 20 documents
+//                                                          # copie réelle de 20 documents, serveur intact
+//   node tools/offload-documents-to-drive.mjs --purge      # simulation de la bascule
+//   node tools/offload-documents-to-drive.mjs --apply --purge --limit 20
+//                                                          # bascule : libère la copie serveur de 20 documents
 //
 // Prérequis (.env.local ou variables d'environnement) :
 //   - NocoDB : les mêmes variables que l'API
@@ -30,6 +33,7 @@ const { summarizeOffloadResults } = await import('../server/driveOffload.mjs');
 
 const args = process.argv.slice(2);
 const apply = args.includes('--apply');
+const purge = args.includes('--purge');
 const limitIndex = args.indexOf('--limit');
 const limit = limitIndex >= 0 ? Number(args[limitIndex + 1]) : Infinity;
 if (!Number.isFinite(limit) && limit !== Infinity) {
@@ -44,11 +48,15 @@ if (!offloader) {
   process.exit(1);
 }
 
-console.log(apply ? '⚠️  MODE RÉEL : envoi vers Drive puis libération de la copie NocoDB'
-  : 'Simulation : aucun envoi, aucune suppression (ajouter --apply pour exécuter)');
+console.log([
+  apply ? 'MODE RÉEL' : 'Simulation : rien n’est modifié (ajouter --apply pour exécuter)',
+  purge ? '⚠️  bascule : la copie NocoDB sera effacée après vérification dans Drive'
+    : 'phase parallèle : copie dans Drive, la copie NocoDB est gardée',
+].join(' — '));
 
 const report = await offloader.sweep({
   dryRun: !apply,
+  purge,
   limit,
   onResult: (result) => {
     const size = result.bytes ? ` ${(result.bytes / 1024 / 1024).toFixed(2)} Mo` : '';
@@ -63,10 +71,10 @@ if (report.status === 'schema_missing') {
 
 const summary = summarizeOffloadResults(report.results);
 console.log('\nRésumé :', summary.byStatus);
-console.log(`${apply ? 'Libéré' : 'À libérer'} : ${(summary.bytes / 1024 / 1024).toFixed(1)} Mo`
-  + ` sur ${report.results.length} document(s) traités (${report.total} encore dans NocoDB).`);
+console.log(`${purge ? (apply ? 'Libéré' : 'À libérer') : 'Concerné'} : ${(summary.bytes / 1024 / 1024).toFixed(1)} Mo`
+  + ` sur ${report.results.length} document(s) traités (${report.total} au total).`);
 
 await fs.mkdir('tmp', { recursive: true });
-const file = path.join('tmp', `drive-offload-${apply ? 'apply' : 'dry-run'}-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
-await fs.writeFile(file, JSON.stringify({ apply, limit: String(limit), ...report, summary }, null, 2));
+const file = path.join('tmp', `drive-offload-${purge ? 'purge-' : ''}${apply ? 'apply' : 'dry-run'}-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
+await fs.writeFile(file, JSON.stringify({ apply, purge, limit: String(limit), ...report, summary }, null, 2));
 console.log(`Rapport : ${file}`);

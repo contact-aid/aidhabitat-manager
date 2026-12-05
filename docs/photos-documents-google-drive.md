@@ -6,11 +6,18 @@ Avant : chaque photo et document de l'app est stocké en base64 dans NocoDB
 (`mobile_documents.contenu_base64` et `mobile_document_chunks`), ce qui fait
 grossir la base du serveur.
 
-Après : quelques secondes après l'enregistrement, l'API envoie le fichier dans
-le dossier Drive du client, puis libère la copie NocoDB. La ligne
-`mobile_documents` reste (titre, tags, dossier) et garde le lien Drive
-(`drive_file_id`, `drive_url`). L'app ne change pas : elle télécharge toujours
-le fichier par l'API, qui va le chercher dans Drive.
+Après, en deux phases :
+
+1. **Phase parallèle (par défaut)** : quelques secondes après l'enregistrement,
+   l'API copie le fichier dans le dossier Drive du client. La copie NocoDB est
+   gardée et l'app continue de la lire, comme aujourd'hui. On vérifie que tout
+   arrive bien dans Drive.
+2. **Bascule** (`DRIVE_PURGE_SERVER_COPY=true`, plus tard, sur décision) : la
+   copie NocoDB est effacée une fois le fichier revérifié dans Drive. L'app lit
+   alors le fichier dans Drive via l'API, sans changement visible.
+
+La ligne `mobile_documents` reste toujours (titre, tags, dossier) et garde le
+lien Drive (`drive_file_id`, `drive_url`).
 
 ## Où vont les fichiers
 
@@ -33,7 +40,8 @@ ou mandat (`doc_mandat_*`) : le fichier reste dans NocoDB, comme avant.
 ## Règles de sûreté
 
 - L'enregistrement par l'ergo ne dépend jamais de Google : l'envoi Drive se fait après coup, en tâche de fond.
-- La copie NocoDB n'est effacée qu'après vérification dans Drive (même MD5, même taille, fichier non supprimé).
+- En phase parallèle, rien n'est jamais effacé du serveur.
+- À la bascule, la copie NocoDB n'est effacée qu'après vérification dans Drive (même MD5, même taille, fichier non supprimé).
 - Si le document a été modifié ou remplacé pendant l'envoi, rien n'est effacé.
 - Un document remplacé (nouveau rapport, photo annotée) efface son ancien lien Drive et repart dans Drive.
 - Supprimer un document dans l'app ne supprime pas le fichier dans Drive.
@@ -47,15 +55,18 @@ ou mandat (`doc_mandat_*`) : le fichier reste dans NocoDB, comme avant.
    - ou OAuth : `GOOGLE_DRIVE_CLIENT_ID`, `GOOGLE_DRIVE_CLIENT_SECRET`, `GOOGLE_DRIVE_REFRESH_TOKEN` (scope `drive`).
 2. `AIRTABLE_TOKEN` (déjà présent) doit pouvoir lire les tables Dossiers et Clients.
 3. Colonnes NocoDB : `npm run nocodb:bootstrap-mobile-schema` ajoute `drive_file_id`, `drive_url`, `drive_md5`, `drive_synced_at` à `mobile_documents`.
-4. Activer l'envoi automatique : `DRIVE_OFFLOAD_ENABLED=true`.
+4. Activer la copie automatique : `DRIVE_OFFLOAD_ENABLED=true` (phase parallèle).
+5. Plus tard, bascule : `DRIVE_PURGE_SERVER_COPY=true` puis `npm run drive:offload -- --purge`.
 
 Sans ces réglages, rien ne change : tout reste dans NocoDB.
 
 ## Ménage des anciens fichiers
 
 ```
-npm run drive:offload                       # simulation, ne modifie rien
-npm run drive:offload -- --apply --limit 20 # vrai envoi sur 20 documents
+npm run drive:offload                                # simulation, ne modifie rien
+npm run drive:offload -- --apply --limit 20          # copie 20 anciens documents, serveur intact
+npm run drive:offload -- --purge                     # simulation de la bascule
+npm run drive:offload -- --apply --purge --limit 20  # bascule : libère 20 documents du serveur
 ```
 
 Un rapport JSON est écrit dans `tmp/`. Commencer par une simulation, puis un

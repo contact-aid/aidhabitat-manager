@@ -2,6 +2,11 @@
 // NocoDB : `mobile_documents.contenu_base64` + `mobile_document_chunks`) vers
 // le dossier Google Drive du bénéficiaire.
 //
+// Deux phases :
+//   - parallèle (par défaut) : le fichier est COPIÉ dans Drive, la copie
+//     NocoDB reste intacte et l'app continue de la lire ;
+//   - bascule (DRIVE_PURGE_SERVER_COPY=true) : la copie NocoDB est effacée.
+//
 // Règle de sûreté : la copie NocoDB n'est effacée qu'APRÈS confirmation que
 // le fichier est bien dans Drive (même empreinte MD5, même taille), et
 // seulement si le document n'a pas été modifié pendant l'envoi. En cas de
@@ -30,8 +35,16 @@ const q = (value) => JSON.stringify(String(value));
 export const hasDriveColumns = (fieldNames) =>
   DRIVE_DOCUMENT_FIELDS.every(([name]) => fieldNames.has(name));
 
-export const isDriveOffloadEnabled = (env = process.env) =>
-  /^(1|true|oui|yes)$/i.test(String(env.DRIVE_OFFLOAD_ENABLED || '').trim());
+const truthy = (value) => /^(1|true|oui|yes)$/i.test(String(value || '').trim());
+
+/** Copie automatique vers Drive après chaque enregistrement. */
+export const isDriveOffloadEnabled = (env = process.env) => truthy(env.DRIVE_OFFLOAD_ENABLED);
+
+/**
+ * Bascule finale : effacer la copie serveur une fois le fichier vérifié dans
+ * Drive. Désactivé par défaut : les deux copies coexistent (phase parallèle).
+ */
+export const isDriveServerPurgeEnabled = (env = process.env) => truthy(env.DRIVE_PURGE_SERVER_COPY);
 
 const READ_FIELDS = [
   'uuid_source', 'beneficiaire_id', 'dossier_id', 'client_document_id', 'titre',
@@ -50,6 +63,7 @@ export const createDriveOffloader = ({
   getDocumentFieldNames,
   log = console,
   now = () => new Date().toISOString(),
+  purgeServerCopy = () => isDriveServerPurgeEnabled(),
 }) => {
   const readDocument = async (documentUuid) => {
     const rows = await queryAll(documentsTableId, {
@@ -88,7 +102,12 @@ export const createDriveOffloader = ({
    * Envoie un document vers Drive puis libère la copie NocoDB.
    * Renvoie `{ status, ... }` sans jamais lever pour un cas « normal ».
    */
-  const offloadDocument = async (documentUuid, { dryRun = false } = {}) => {
+  const clearLocalCopy = async (record, chunks) => {
+    if (str(field(record, 'contenu_base64'))) await updateRecord(documentsTableId, record.id, { contenu_base64: '' });
+    if (chunks.length > 0) await deleteChunks(chunks);
+  };
+
+  const offloadDocument = async (documentUuid, { dryRun = false, purge = purgeServerCopy() } = {}) => {
     if (!documentUuid) return { status: 'invalid' };
     if (!(await columnsReady())) return { status: 'schema_missing' };
     const record = await readDocument(documentUuid);
@@ -100,11 +119,22 @@ export const createDriveOffloader = ({
     const existingDriveId = str(field(record, 'drive_file_id'));
 
     if (existingDriveId) {
-      // Déjà dans Drive. S'il reste des morceaux (coupure après l'écriture
-      // du lien), on les efface : l'envoi a été confirmé avant.
-      const leftovers = await listChunks(documentUuid);
-      if (!dryRun && leftovers.length > 0) await deleteChunks(leftovers);
-      return { status: 'already', driveFileId: existingDriveId, cleanedChunks: leftovers.length };
+      // Déjà copié dans Drive. En phase parallèle, on garde la copie serveur.
+      if (!purge) return { status: 'already', driveFileId: existingDriveId };
+      // Bascule : on revérifie que Drive a exactement le contenu serveur
+      // avant d'effacer celui-ci.
+      const local = await readLocalContent(record);
+      if (local.base64 === null) return { status: 'incomplete_chunks', driveFileId: existingDriveId };
+      if (!local.base64) return { status: 'already', driveFileId: existingDriveId };
+      const localBuffer = Buffer.from(local.base64, 'base64');
+      const remote = await drive.getFile(existingDriveId);
+      if (!remote || remote.trashed || remote.md5Checksum !== md5Hex(localBuffer)
+        || Number(remote.size) !== localBuffer.length) {
+        return { status: 'verify_failed', driveFileId: existingDriveId };
+      }
+      if (dryRun) return { status: 'would_purge', driveFileId: existingDriveId, bytes: localBuffer.length };
+      await clearLocalCopy(record, local.chunks);
+      return { status: 'purged', driveFileId: existingDriveId, bytes: localBuffer.length };
     }
     // Les mandats comparent leur contenu en base pour éviter les doublons :
     // on les laisse dans NocoDB pour l'instant.
@@ -124,7 +154,7 @@ export const createDriveOffloader = ({
     if (!base64) return { status: 'empty' };
     const buffer = Buffer.from(base64, 'base64');
     const localMd5 = md5Hex(buffer);
-    if (dryRun) return { status: 'would_offload', folderId, category, bytes: buffer.length };
+    if (dryRun) return { status: purge ? 'would_offload' : 'would_copy', folderId, category, bytes: buffer.length };
 
     // Reprise : un envoi précédent a pu aboutir sans que le lien soit écrit.
     const previous = (await drive.findByAppProperty(DRIVE_APP_PROPERTY, documentUuid).catch(() => []))
@@ -157,8 +187,9 @@ export const createDriveOffloader = ({
       drive_url: str(check.webViewLink || uploaded.webViewLink),
       drive_md5: localMd5,
       drive_synced_at: now(),
-      ...(str(field(latest, 'contenu_base64')) ? { contenu_base64: '' } : {}),
+      ...(purge && str(field(latest, 'contenu_base64')) ? { contenu_base64: '' } : {}),
     });
+    if (!purge) return { status: 'copied', driveFileId: uploaded.id, folderId, category, bytes: buffer.length };
     if (chunks.length > 0) await deleteChunks(chunks);
     return { status: 'offloaded', driveFileId: uploaded.id, folderId, category, bytes: buffer.length };
   };
@@ -167,18 +198,25 @@ export const createDriveOffloader = ({
    * Passe sur tous les documents encore stockés dans NocoDB.
    * `dryRun` : ne fait que compter, n'envoie ni n'efface rien.
    */
-  const sweep = async ({ dryRun = true, limit = Infinity, onResult = () => {} } = {}) => {
+  const sweep = async ({ dryRun = true, limit = Infinity, purge = purgeServerCopy(), onResult = () => {} } = {}) => {
     if (!(await columnsReady())) return { status: 'schema_missing', results: [] };
     const rows = await queryAll(documentsTableId, {
       fields: ['uuid_source', 'drive_file_id'],
       where: '(drive_file_id,blank)',
     });
+    // Bascule : reprendre aussi les documents déjà copiés pour libérer le serveur.
+    if (purge) {
+      rows.push(...await queryAll(documentsTableId, {
+        fields: ['uuid_source', 'drive_file_id'],
+        where: '(drive_file_id,notblank)',
+      }));
+    }
     const results = [];
     for (const row of rows.slice(0, limit)) {
       const uuid = str(field(row, 'uuid_source'));
       let result;
       try {
-        result = { uuid, ...(await offloadDocument(uuid, { dryRun })) };
+        result = { uuid, ...(await offloadDocument(uuid, { dryRun, purge })) };
       } catch (error) {
         result = { uuid, status: 'error', error: str(error?.message || error) };
       }
@@ -196,7 +234,7 @@ export const summarizeOffloadResults = (results) => {
   let bytes = 0;
   for (const result of results) {
     byStatus[result.status] = (byStatus[result.status] || 0) + 1;
-    if (result.status === 'offloaded' || result.status === 'would_offload') bytes += Number(result.bytes) || 0;
+    if (['offloaded', 'would_offload', 'purged', 'would_purge', 'copied', 'would_copy'].includes(result.status)) bytes += Number(result.bytes) || 0;
   }
   return { byStatus, bytes };
 };

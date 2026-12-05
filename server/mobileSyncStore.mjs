@@ -2092,7 +2092,7 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
     setTimeout(() => {
       driveOffloader.offloadDocument(uuid)
         .then((result) => {
-          if (!['offloaded', 'already', 'no_folder', 'skipped_mandat'].includes(result.status)) {
+          if (!['offloaded', 'copied', 'already', 'no_folder', 'skipped_mandat'].includes(result.status)) {
             console.warn(`[drive] document ${uuid} non envoyé : ${result.status}`);
           }
         })

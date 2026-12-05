@@ -18,6 +18,8 @@ const fakeNoco = (documents, chunks = []) => {
     if (eq) return String(row.fields[eq[1]] ?? '') === JSON.parse(eq[2]);
     const blank = where.match(/^\((\w+),blank\)$/);
     if (blank) return !row.fields[blank[1]];
+    const notBlank = where.match(/^\((\w+),notblank\)$/);
+    if (notBlank) return Boolean(row.fields[notBlank[1]]);
     throw new Error(`where non géré : ${where}`);
   };
   return {
@@ -65,12 +67,53 @@ const baseDoc = (fields = {}) => ({
   },
 });
 
-const makeOffloader = (noco, drive, folders = { photos: 'PHOTOS', documents: 'DOCS', reports: 'DIAG', root: 'ROOT' }) =>
+const FOLDERS = { photos: 'PHOTOS', documents: 'DOCS', reports: 'DIAG', root: 'ROOT' };
+const makeOffloader = (noco, drive, folders = FOLDERS, { purge = true } = {}) =>
   createDriveOffloader({
     ...noco, documentsTableId: 'docs', documentChunksTableId: 'chunks', drive,
     resolveFolders: async () => folders, getDocumentFieldNames: async () => ALL_FIELDS,
-    log: { warn() {} }, now: () => '2026-12-04T11:00:00Z',
+    log: { warn() {} }, now: () => '2026-12-04T11:00:00Z', purgeServerCopy: () => purge,
   });
+
+test('phase parallèle (par défaut) : copie dans Drive, la copie serveur reste intacte', async () => {
+  const pdf = crypto.randomBytes(3000).toString('base64');
+  const chunks = [pdf.slice(0, 1500), pdf.slice(1500)].map((chunk, index) => ({
+    id: 10 + index, fields: { document_uuid_source: 'doc-1', chunk_index: index, chunk_base64: chunk },
+  }));
+  const noco = fakeNoco([baseDoc(), baseDoc({ uuid_source: 'doc-2', contenu_base64: '', nom_fichier: 'scan.pdf',
+    mime_type: 'application/pdf' })], chunks.map((c) => ({ ...c, fields: { ...c.fields, document_uuid_source: 'doc-2' } })));
+  noco.tables.docs[1].id = 2;
+  const offloader = makeOffloader(noco, fakeDrive(), FOLDERS, { purge: false });
+  assert.equal((await offloader.offloadDocument('doc-1')).status, 'copied');
+  assert.equal((await offloader.offloadDocument('doc-2')).status, 'copied');
+  assert.equal(noco.tables.docs[0].fields.contenu_base64, photo.toString('base64'));
+  assert.equal(noco.tables.docs[0].fields.drive_file_id, 'file1');
+  assert.equal(noco.tables.chunks.length, 2, 'morceaux conservés');
+  assert.equal((await offloader.offloadDocument('doc-1')).status, 'already');
+  assert.equal(noco.tables.docs[0].fields.contenu_base64, photo.toString('base64'));
+});
+
+test('bascule : un document déjà copié est revérifié puis libéré sur le serveur', async () => {
+  const noco = fakeNoco([baseDoc()]);
+  const drive = fakeDrive();
+  await makeOffloader(noco, drive, FOLDERS, { purge: false }).offloadDocument('doc-1');
+  const dry = await makeOffloader(noco, drive).sweep({ dryRun: true, purge: true });
+  assert.deepEqual(summarizeOffloadResults(dry.results).byStatus, { would_purge: 1 });
+  assert.notEqual(noco.tables.docs[0].fields.contenu_base64, '');
+  const real = await makeOffloader(noco, drive).sweep({ dryRun: false, purge: true });
+  assert.deepEqual(summarizeOffloadResults(real.results).byStatus, { purged: 1 });
+  assert.equal(noco.tables.docs[0].fields.contenu_base64, '');
+  assert.equal(drive.uploads, 1, 'pas de second envoi');
+});
+
+test('bascule : si le fichier Drive a disparu, la copie serveur est gardée', async () => {
+  const noco = fakeNoco([baseDoc()]);
+  const drive = fakeDrive();
+  await makeOffloader(noco, drive, FOLDERS, { purge: false }).offloadDocument('doc-1');
+  drive.files.get('file1').trashed = true;
+  assert.equal((await makeOffloader(noco, drive).offloadDocument('doc-1')).status, 'verify_failed');
+  assert.notEqual(noco.tables.docs[0].fields.contenu_base64, '');
+});
 
 test('une photo part dans « 4 - Photos » et la copie serveur est libérée après vérification', async () => {
   const noco = fakeNoco([baseDoc()]);
@@ -167,7 +210,7 @@ test('le mode simulation compte sans rien envoyer ni effacer', async () => {
   const noco = fakeNoco([baseDoc(), baseDoc({ uuid_source: 'doc-2' })]);
   noco.tables.docs[1].id = 2;
   const drive = fakeDrive();
-  const report = await makeOffloader(noco, drive).sweep({ dryRun: true });
+  const report = await makeOffloader(noco, drive).sweep({ dryRun: true, purge: true });
   assert.equal(report.total, 2);
   assert.deepEqual(summarizeOffloadResults(report.results).byStatus, { would_offload: 2 });
   assert.equal(drive.uploads, 0);
