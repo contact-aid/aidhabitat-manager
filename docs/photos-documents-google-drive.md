@@ -56,7 +56,11 @@ ou mandat (`doc_mandat_*`) : le fichier reste dans NocoDB, comme avant.
 2. `AIRTABLE_TOKEN` (déjà présent) doit pouvoir lire les tables Dossiers et Clients.
 3. Colonnes NocoDB : `npm run nocodb:bootstrap-mobile-schema` ajoute `drive_file_id`, `drive_url`, `drive_md5`, `drive_synced_at` à `mobile_documents`.
 4. Activer la copie automatique : `DRIVE_OFFLOAD_ENABLED=true` (phase parallèle).
-5. Plus tard, bascule : `DRIVE_PURGE_SERVER_COPY=true` puis `npm run drive:offload -- --purge`.
+5. Rattrapage des anciens fichiers : `DRIVE_BACKFILL_ENABLED=true` puis redéployer. Une minute après le
+   démarrage, l'API copie en tâche de fond tous les documents pas encore dans Drive (rien n'est effacé).
+   Un fichier strictement identique (même MD5) déjà présent dans le dossier Drive est relié au lieu
+   d'être renvoyé. État : `GET /api/admin/drive/status` (admin).
+6. Plus tard, bascule : `DRIVE_PURGE_SERVER_COPY=true` puis `npm run drive:offload -- --purge`.
 
 Sans ces réglages, rien ne change : tout reste dans NocoDB.
 

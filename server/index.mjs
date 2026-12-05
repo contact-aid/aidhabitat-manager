@@ -81,6 +81,7 @@ import {
 } from './reports/generateVisitReport.mjs';
 import { mergeInlineDocuments } from './reports/inlineReportDocuments.mjs';
 import { createVisitPhotoOrderStore } from './visitPhotoOrderStore.mjs';
+import { isDriveBackfillEnabled, isDriveOffloadEnabled, isDriveServerPurgeEnabled } from './driveOffload.mjs';
 import { resolveReportEpciAid } from './reports/reportEpciAid.mjs';
 import { readReportRecommendations } from './reports/reportRecommendationSource.mjs';
 import { readLocalWikiReportImage } from './reports/localWikiReportImage.mjs';
@@ -4840,6 +4841,20 @@ app.post('/api/auth/provision', requireAdmin, async (req, res, next) => {
   } catch (error) {
     next(error);
   }
+});
+
+// Copie Google Drive : état du rattrapage des anciens fichiers (admin).
+app.get('/api/admin/drive/status', requireAdmin, (_req, res) => {
+  res.json({
+    success: true,
+    error: null,
+    data: {
+      copyEnabled: isDriveOffloadEnabled(),
+      backfillEnabled: isDriveBackfillEnabled(),
+      purgeEnabled: isDriveServerPurgeEnabled(),
+      backfill: mobileSyncStore.getDriveBackfillStatus(),
+    },
+  });
 });
 
 app.get('/api/admin/access-members', requireAdmin, async (_req, res, next) => {
@@ -9728,6 +9743,12 @@ if (isDirectExecution) {
   const server = app.listen(port, () => {
     console.log(`[nocodb-api] listening on http://127.0.0.1:${port}`);
   });
+
+  // Rattrapage Drive des anciens fichiers (copie seule, rien n'est effacé),
+  // une minute après le démarrage pour ne pas gêner la reprise du trafic.
+  if (isDriveOffloadEnabled() && isDriveBackfillEnabled()) {
+    setTimeout(() => mobileSyncStore.startDriveBackfill(), 60_000).unref?.();
+  }
 
   const shutdown = async () => {
     server.close();

@@ -9,7 +9,7 @@ import { createKeyedSerialExecutor } from './keyedSerialExecutor.mjs';
 import { callNocoTool, requestConditionalNocodbRest } from './nocodbMcpClient.mjs';
 import { createGoogleDriveClientFromEnv } from './googleDrive.mjs';
 import { createDriveFolderResolver } from './driveFolders.mjs';
-import { createDriveOffloader, DRIVE_DOCUMENT_FIELDS, hasDriveColumns, isDriveOffloadEnabled } from './driveOffload.mjs';
+import { createDriveOffloader, DRIVE_DOCUMENT_FIELDS, hasDriveColumns, isDriveOffloadEnabled, summarizeOffloadResults } from './driveOffload.mjs';
 import { notePageReadFields } from './notePageFields.mjs';
 import { isIndependentNote, stampNoteInitialization, readNoteDrawing } from './independentNotes.mjs';
 
@@ -2121,7 +2121,7 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
       ensureDriveColumns()
         .then(() => driveOffloader.offloadDocument(uuid))
         .then((result) => {
-          if (!['offloaded', 'copied', 'already', 'no_folder', 'skipped_mandat'].includes(result.status)) {
+          if (!['offloaded', 'copied', 'linked_existing', 'already', 'no_folder', 'skipped_mandat'].includes(result.status)) {
             console.warn(`[drive] document ${uuid} non envoyé : ${result.status}`);
           }
         })
@@ -2150,6 +2150,8 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
 
 export const createMobileSyncStore = ({ absoluteUrl, preferLocal = false }) => {
   let adapterPromise;
+  const driveBackfill = { running: false, startedAt: null, finishedAt: null, processed: 0,
+    total: null, byStatus: {}, bytes: 0, errors: [] };
 
   const getAdapter = async ({ forceRefresh = false } = {}) => {
     if (!adapterPromise || forceRefresh) {
@@ -2452,6 +2454,51 @@ export const createMobileSyncStore = ({ absoluteUrl, preferLocal = false }) => {
     async getDriveOffloader() {
       const adapter = await getAdapter();
       return adapter.driveOffloader || null;
+    },
+
+    /**
+     * Copie en tâche de fond vers Drive des fichiers déjà présents avant
+     * l'activation (phase parallèle : rien n'est effacé du serveur).
+     */
+    startDriveBackfill({ pauseMs = 400 } = {}) {
+      if (driveBackfill.running) return driveBackfill;
+      Object.assign(driveBackfill, {
+        running: true, startedAt: new Date().toISOString(), finishedAt: null,
+        processed: 0, total: null, byStatus: {}, bytes: 0, errors: [],
+      });
+      (async () => {
+        const adapter = await getAdapter();
+        if (!adapter.driveOffloader) throw new Error('Google Drive non configuré');
+        await adapter.ensureDriveColumns();
+        const report = await adapter.driveOffloader.sweep({
+          dryRun: false,
+          purge: false,
+          pauseMs,
+          onResult: (result) => {
+            driveBackfill.processed += 1;
+            driveBackfill.byStatus[result.status] = (driveBackfill.byStatus[result.status] || 0) + 1;
+            if (result.status === 'error' && driveBackfill.errors.length < 50) {
+              driveBackfill.errors.push({ uuid: result.uuid, error: result.error });
+            }
+          },
+        });
+        driveBackfill.total = report.total ?? driveBackfill.processed;
+        driveBackfill.bytes = summarizeOffloadResults(report.results || []).bytes;
+        console.info('[drive] rattrapage terminé', JSON.stringify(driveBackfill.byStatus));
+      })()
+        .catch((error) => {
+          driveBackfill.errors.push({ error: String(error?.message || error) });
+          console.warn('[drive] rattrapage interrompu :', error?.message || error);
+        })
+        .finally(() => {
+          driveBackfill.running = false;
+          driveBackfill.finishedAt = new Date().toISOString();
+        });
+      return driveBackfill;
+    },
+
+    getDriveBackfillStatus() {
+      return { ...driveBackfill, byStatus: { ...driveBackfill.byStatus }, errors: [...driveBackfill.errors] };
     },
   };
 };

@@ -304,3 +304,16 @@ test('activation : les colonnes drive_* manquantes sont ajoutées, sans rien d�
   assert.ok(posted.every((p) => p.method === 'POST' && p.path === '/api/v2/meta/tables/tblDocs/columns'));
   assert.equal(posted.find((p) => p.body.title === 'drive_synced_at').body.uidt, 'DateTime');
 });
+
+test('pas de doublon : un fichier identique déjà dans le dossier Drive est relié, pas renvoyé', async () => {
+  const noco = fakeNoco([baseDoc()]);
+  const drive = fakeDrive();
+  drive.files.set('ergo1', { id: 'ergo1', parents: ['PHOTOS'], size: String(photo.length),
+    md5Checksum: md5Hex(photo), webViewLink: 'https://drive.google.com/file/d/ergo1/view' });
+  drive.listFolderFiles = async (folderId) => [...drive.files.values()].filter((f) => f.parents?.includes(folderId));
+  const result = await makeOffloader(noco, drive, FOLDERS, { purge: false }).offloadDocument('doc-1');
+  assert.equal(result.status, 'linked_existing');
+  assert.equal(drive.uploads, 0);
+  assert.equal(noco.tables.docs[0].fields.drive_file_id, 'ergo1');
+  assert.notEqual(noco.tables.docs[0].fields.contenu_base64, '', 'copie serveur gardée');
+});

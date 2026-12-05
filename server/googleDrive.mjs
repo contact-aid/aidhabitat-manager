@@ -166,6 +166,23 @@ export const createGoogleDriveClient = ({
       return Array.isArray(payload.files) ? payload.files : [];
     },
 
+    /** Fichiers (non supprimés) directement dans un dossier, avec leur MD5. */
+    async listFolderFiles(folderId, { max = 2000 } = {}) {
+      const q = `'${String(folderId).replace(/'/g, "\\'")}' in parents and trashed=false`;
+      const files = [];
+      let pageToken = '';
+      do {
+        const response = await request(
+          `${API}/files?q=${encodeURIComponent(q)}&supportsAllDrives=true&includeItemsFromAllDrives=true`
+          + `&fields=nextPageToken,files(${FILE_FIELDS})&pageSize=1000${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`,
+        );
+        const payload = await response.json();
+        files.push(...(Array.isArray(payload.files) ? payload.files : []));
+        pageToken = payload.nextPageToken || '';
+      } while (pageToken && files.length < max);
+      return files;
+    },
+
     async downloadFile(fileId) {
       const response = await request(
         `${API}/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,

@@ -44,6 +44,9 @@ export const isDriveOffloadEnabled = (env = process.env) => truthy(env.DRIVE_OFF
  * Bascule finale : effacer la copie serveur une fois le fichier vérifié dans
  * Drive. Désactivé par défaut : les deux copies coexistent (phase parallèle).
  */
+/** Copie en tâche de fond des fichiers déjà présents avant l'activation. */
+export const isDriveBackfillEnabled = (env = process.env) => truthy(env.DRIVE_BACKFILL_ENABLED);
+
 export const isDriveServerPurgeEnabled = (env = process.env) => truthy(env.DRIVE_PURGE_SERVER_COPY);
 
 const READ_FIELDS = [
@@ -102,6 +105,17 @@ export const createDriveOffloader = ({
    * Envoie un document vers Drive puis libère la copie NocoDB.
    * Renvoie `{ status, ... }` sans jamais lever pour un cas « normal ».
    */
+  // Contenu des dossiers Drive, gardé quelques minutes (ménage par lots).
+  const folderCache = new Map();
+  const listFolderCached = async (folderId) => {
+    const hit = folderCache.get(folderId);
+    if (hit && hit.expiresAt > Date.now()) return hit.files;
+    if (typeof drive.listFolderFiles !== 'function') return [];
+    const files = await drive.listFolderFiles(folderId).catch(() => []);
+    folderCache.set(folderId, { files, expiresAt: Date.now() + 5 * 60 * 1000 });
+    return files;
+  };
+
   const clearLocalCopy = async (record, chunks) => {
     if (str(field(record, 'contenu_base64'))) await updateRecord(documentsTableId, record.id, { contenu_base64: '' });
     if (chunks.length > 0) await deleteChunks(chunks);
@@ -159,7 +173,11 @@ export const createDriveOffloader = ({
     // Reprise : un envoi précédent a pu aboutir sans que le lien soit écrit.
     const previous = (await drive.findByAppProperty(DRIVE_APP_PROPERTY, documentUuid).catch(() => []))
       .find((file) => file.md5Checksum === localMd5);
-    const uploaded = previous || await drive.uploadFile({
+    // Pas de doublon : un fichier strictement identique (même MD5) déjà
+    // déposé dans le dossier du client est relié au lieu d'être renvoyé.
+    const identical = previous ? null : (await listFolderCached(folderId))
+      .find((file) => file.md5Checksum === localMd5 && Number(file.size) === buffer.length && !file.trashed);
+    const uploaded = previous || identical || await drive.uploadFile({
       folderId,
       name: fileName,
       mimeType,
@@ -189,7 +207,9 @@ export const createDriveOffloader = ({
       drive_synced_at: now(),
       ...(purge && str(field(latest, 'contenu_base64')) ? { contenu_base64: '' } : {}),
     });
-    if (!purge) return { status: 'copied', driveFileId: uploaded.id, folderId, category, bytes: buffer.length };
+    if (!identical) folderCache.get(folderId)?.files.push(check);
+    const reused = Boolean(identical) || undefined;
+    if (!purge) return { status: reused ? 'linked_existing' : 'copied', driveFileId: uploaded.id, folderId, category, bytes: buffer.length };
     if (chunks.length > 0) await deleteChunks(chunks);
     return { status: 'offloaded', driveFileId: uploaded.id, folderId, category, bytes: buffer.length };
   };
@@ -198,7 +218,7 @@ export const createDriveOffloader = ({
    * Passe sur tous les documents encore stockés dans NocoDB.
    * `dryRun` : ne fait que compter, n'envoie ni n'efface rien.
    */
-  const sweep = async ({ dryRun = true, limit = Infinity, purge = purgeServerCopy(), onResult = () => {} } = {}) => {
+  const sweep = async ({ dryRun = true, limit = Infinity, purge = purgeServerCopy(), pauseMs = 0, onResult = () => {} } = {}) => {
     if (!(await columnsReady())) return { status: 'schema_missing', results: [] };
     const rows = await queryAll(documentsTableId, {
       fields: ['uuid_source', 'drive_file_id'],
@@ -222,6 +242,7 @@ export const createDriveOffloader = ({
       }
       results.push(result);
       onResult(result);
+      if (pauseMs > 0) await new Promise((resolve) => setTimeout(resolve, pauseMs));
     }
     return { status: 'done', total: rows.length, results };
   };
@@ -234,7 +255,7 @@ export const summarizeOffloadResults = (results) => {
   let bytes = 0;
   for (const result of results) {
     byStatus[result.status] = (byStatus[result.status] || 0) + 1;
-    if (['offloaded', 'would_offload', 'purged', 'would_purge', 'copied', 'would_copy'].includes(result.status)) bytes += Number(result.bytes) || 0;
+    if (['offloaded', 'would_offload', 'purged', 'would_purge', 'copied', 'would_copy', 'linked_existing'].includes(result.status)) bytes += Number(result.bytes) || 0;
   }
   return { byStatus, bytes };
 };
