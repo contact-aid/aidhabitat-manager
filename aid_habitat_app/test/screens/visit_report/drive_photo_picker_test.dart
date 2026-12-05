@@ -104,4 +104,40 @@ void main() {
     expect(result!.map((d) => d.sourceTag), ['drive-source:photoC000003', 'drive-source:photoA000001']);
     expect(result!.first.fileName, 'photoC000003.jpg');
   });
+
+  testWidgets('webapp : fenêtre 80 % et lien « Importer depuis l’ordinateur »', (tester) async {
+    tester.view.physicalSize = const Size(1600, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    var deviceImport = 0;
+    List<DrivePhotoDownload>? result = const [];
+    await tester.pumpWidget(MaterialApp(
+      home: Builder(
+        builder: (context) => TextButton(
+          onPressed: () async {
+            result = await showDrivePhotoPicker(
+              context: context,
+              patientId: 'p1',
+              sectionLabel: 'Logement',
+              service: DrivePhotosService(client: _mockDrive()),
+              asDialog: true,
+              deviceImportLabel: 'Importer depuis l’ordinateur',
+              onImportFromDevice: () => deviceImport++,
+            );
+          },
+          child: const Text('ouvrir'),
+        ),
+      ),
+    ));
+    await tester.tap(find.text('ouvrir'));
+    await tester.pumpAndSettle();
+    final dialogSize = tester.getSize(find.byType(DrivePhotoPickerScreen));
+    expect(dialogSize.width, closeTo(1280, 1));
+    expect(dialogSize.height, closeTo(800, 1));
+    await tester.tap(find.text('Importer depuis l’ordinateur'));
+    await tester.pumpAndSettle();
+    expect(deviceImport, 1);
+    expect(result, isNull);
+    expect(find.byType(DrivePhotoPickerScreen), findsNothing);
+  });
 }

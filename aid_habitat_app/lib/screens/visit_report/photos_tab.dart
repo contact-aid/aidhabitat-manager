@@ -401,6 +401,12 @@ class _PhotosTabState extends State<PhotosTab>
   /// déjà rangées dans le dossier « 4 - Photos » du client sur le Drive.
   Future<void> _showAddPhotoMenu(String categoryTag) async {
     if (_isImporting) return;
+    // Webapp (rapports rédigés sur ordinateur) : le « + » ouvre directement
+    // les photos du Drive, avec un petit lien pour importer un fichier.
+    if (kIsWeb && !ConnectivityService().isOffline) {
+      await _importFromDrive(categoryTag, offerDeviceImport: true);
+      return;
+    }
     final choice = await showModalBottomSheet<String>(
       context: context,
       showDragHandle: true,
@@ -447,12 +453,23 @@ class _PhotosTabState extends State<PhotosTab>
   /// Photos choisies dans le Drive, dans l'ordre où l'ergo les a touchées.
   /// Chaque photo garde le tag `drive-source:<id>` : le serveur la relie à
   /// l'original au lieu d'en recopier une dans le Drive.
-  Future<void> _importFromDrive(String categoryTag) async {
+  Future<void> _importFromDrive(
+    String categoryTag, {
+    bool offerDeviceImport = false,
+  }) async {
     final base = _parseSectionTag(categoryTag)?.baseTag ?? categoryTag;
     final downloads = await showDrivePhotoPicker(
       context: context,
       patientId: widget.dossier.patient.id,
       sectionLabel: visitPhotoTagShortLabel(base),
+      asDialog: kIsWeb,
+      deviceImportLabel: 'Importer depuis l’ordinateur',
+      onImportFromDevice: offerDeviceImport
+          ? () => _captureFromSource(
+              categoryTag: categoryTag,
+              source: ImageSource.gallery,
+            )
+          : null,
     );
     if (!mounted || downloads == null || downloads.isEmpty) return;
     setState(() => _isImporting = true);

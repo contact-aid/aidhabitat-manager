@@ -34,16 +34,41 @@ Future<List<DrivePhotoDownload>?> showDrivePhotoPicker({
   required String patientId,
   required String sectionLabel,
   DrivePhotosService? service,
+  bool asDialog = false,
+  String? deviceImportLabel,
+  VoidCallback? onImportFromDevice,
 }) {
-  return Navigator.of(context).push<List<DrivePhotoDownload>>(
-    MaterialPageRoute(
-      fullscreenDialog: true,
-      builder: (_) => DrivePhotoPickerScreen(
-        patientId: patientId,
-        sectionLabel: sectionLabel,
-        service: service ?? DrivePhotosService(),
-      ),
-    ),
+  Widget buildScreen() => DrivePhotoPickerScreen(
+    patientId: patientId,
+    sectionLabel: sectionLabel,
+    service: service ?? DrivePhotosService(),
+    deviceImportLabel: deviceImportLabel,
+    onImportFromDevice: onImportFromDevice,
+  );
+  if (!asDialog) {
+    return Navigator.of(context).push<List<DrivePhotoDownload>>(
+      MaterialPageRoute(fullscreenDialog: true, builder: (_) => buildScreen()),
+    );
+  }
+  // Webapp : fenêtre qui occupe environ 80 % de la page.
+  return showDialog<List<DrivePhotoDownload>>(
+    context: context,
+    builder: (dialogContext) {
+      final size = MediaQuery.of(dialogContext).size;
+      return Dialog(
+        insetPadding: EdgeInsets.symmetric(
+          horizontal: size.width * 0.1,
+          vertical: size.height * 0.1,
+        ),
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        child: SizedBox(
+          width: size.width * 0.8,
+          height: size.height * 0.8,
+          child: buildScreen(),
+        ),
+      );
+    },
   );
 }
 
@@ -53,11 +78,18 @@ class DrivePhotoPickerScreen extends StatefulWidget {
     required this.patientId,
     required this.sectionLabel,
     required this.service,
+    this.deviceImportLabel,
+    this.onImportFromDevice,
   });
 
   final String patientId;
   final String sectionLabel;
   final DrivePhotosService service;
+
+  /// Petit lien de recours (photo absente du Drive) : ferme la fenêtre
+  /// puis appelle [onImportFromDevice].
+  final String? deviceImportLabel;
+  final VoidCallback? onImportFromDevice;
 
   @override
   State<DrivePhotoPickerScreen> createState() => _DrivePhotoPickerScreenState();
@@ -115,12 +147,33 @@ class _DrivePhotoPickerScreenState extends State<DrivePhotoPickerScreen> {
     }
   }
 
+  Widget? _deviceImportLink() {
+    final callback = widget.onImportFromDevice;
+    if (callback == null) return null;
+    return TextButton.icon(
+      onPressed: _downloading
+          ? null
+          : () {
+              Navigator.of(context).pop();
+              callback();
+            },
+      icon: const Icon(LucideIcons.upload, size: 16),
+      label: Text(widget.deviceImportLabel ?? 'Importer depuis l’appareil'),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final listing = _listing;
     final count = _selection.length;
     return Scaffold(
       appBar: AppBar(
+        automaticallyImplyLeading: false,
+        leading: IconButton(
+          tooltip: 'Fermer',
+          icon: const Icon(LucideIcons.x),
+          onPressed: _downloading ? null : () => Navigator.of(context).pop(),
+        ),
         title: Text('Photos du Drive · ${widget.sectionLabel}'),
         actions: [
           if (listing?.folderUrl != null)
@@ -161,28 +214,42 @@ class _DrivePhotoPickerScreenState extends State<DrivePhotoPickerScreen> {
       return _Message(
         icon: LucideIcons.cloudOff,
         text: _error!,
-        action: TextButton(onPressed: _load, child: const Text('Réessayer')),
+        action: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextButton(onPressed: _load, child: const Text('Réessayer')),
+            ?_deviceImportLink(),
+          ],
+        ),
       );
     }
     if (listing == null) return const Center(child: CircularProgressIndicator());
     if (!listing.available) {
-      return _Message(icon: LucideIcons.folderX, text: listing.unavailableMessage);
+      return _Message(icon: LucideIcons.folderX, text: listing.unavailableMessage, action: _deviceImportLink());
     }
     if (listing.photos.isEmpty) {
-      return const _Message(
+      return _Message(
         icon: LucideIcons.imageOff,
         text: 'Aucune photo dans le dossier « 4 - Photos » de ce client.',
+        action: _deviceImportLink(),
       );
     }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
-          child: Text(
-            'Touchez les photos dans l’ordre voulu : la première touchée porte le numéro 1. '
-            'Vous pourrez encore les déplacer ensuite dans l’onglet Photos.',
-            style: Theme.of(context).textTheme.bodyMedium,
+          padding: const EdgeInsets.fromLTRB(20, 16, 12, 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Sélectionnez les photos dans l’ordre voulu : la première porte le numéro 1. '
+                  'Vous pourrez encore les déplacer ensuite dans l’onglet Photos.',
+                  style: Theme.of(context).textTheme.bodyMedium,
+                ),
+              ),
+              ?_deviceImportLink(),
+            ],
           ),
         ),
         Expanded(
