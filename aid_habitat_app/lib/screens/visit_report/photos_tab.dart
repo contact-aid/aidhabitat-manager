@@ -23,6 +23,7 @@ import '../../services/image_compressor.dart';
 import '../../services/media_cache_service.dart';
 import '../../services/sync_engine.dart';
 import '../../services/web_file_picker.dart';
+import 'drive_photo_picker.dart';
 
 /// Onglet « Photos » du relevé de visite — alimente la page 8 du
 /// rapport PDF (« Photos du logement »).
@@ -396,6 +397,98 @@ class _PhotosTabState extends State<PhotosTab>
     }
   }
 
+  /// Menu du « + » : appareil photo, photothèque de l'iPad, ou photos
+  /// déjà rangées dans le dossier « 4 - Photos » du client sur le Drive.
+  Future<void> _showAddPhotoMenu(String categoryTag) async {
+    if (_isImporting) return;
+    // Webapp (rapports rédigés sur ordinateur) : le « + » ouvre directement
+    // les photos du Drive, avec un petit lien pour importer un fichier.
+    if (kIsWeb && !ConnectivityService().isOffline) {
+      await _importFromDrive(categoryTag, offerDeviceImport: true);
+      return;
+    }
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(LucideIcons.camera),
+              title: const Text('Prendre une photo'),
+              onTap: () => Navigator.of(sheetContext).pop('camera'),
+            ),
+            ListTile(
+              leading: const Icon(LucideIcons.image),
+              title: const Text('Photothèque de l’appareil'),
+              onTap: () => Navigator.of(sheetContext).pop('gallery'),
+            ),
+            ListTile(
+              leading: const Icon(LucideIcons.hardDrive),
+              title: const Text('Depuis le Drive'),
+              subtitle: Text(
+                ConnectivityService().isOffline
+                    ? 'Indisponible hors connexion'
+                    : 'Dossier « 4 - Photos » du client',
+              ),
+              enabled: !ConnectivityService().isOffline,
+              onTap: () => Navigator.of(sheetContext).pop('drive'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || choice == null) return;
+    switch (choice) {
+      case 'camera':
+        await _captureFromSource(categoryTag: categoryTag, source: ImageSource.camera);
+      case 'gallery':
+        await _captureFromSource(categoryTag: categoryTag, source: ImageSource.gallery);
+      case 'drive':
+        await _importFromDrive(categoryTag);
+    }
+  }
+
+  /// Photos choisies dans le Drive, dans l'ordre où l'ergo les a touchées.
+  /// Chaque photo garde le tag `drive-source:<id>` : le serveur la relie à
+  /// l'original au lieu d'en recopier une dans le Drive.
+  Future<void> _importFromDrive(
+    String categoryTag, {
+    bool offerDeviceImport = false,
+  }) async {
+    final base = _parseSectionTag(categoryTag)?.baseTag ?? categoryTag;
+    final downloads = await showDrivePhotoPicker(
+      context: context,
+      patientId: widget.dossier.patient.id,
+      sectionLabel: visitPhotoTagShortLabel(base),
+      asDialog: kIsWeb,
+      deviceImportLabel: 'Importer depuis l’ordinateur',
+      onImportFromDevice: offerDeviceImport
+          ? () => _captureFromSource(
+              categoryTag: categoryTag,
+              source: ImageSource.gallery,
+            )
+          : null,
+    );
+    if (!mounted || downloads == null || downloads.isEmpty) return;
+    setState(() => _isImporting = true);
+    try {
+      await _persistPickedFilesOptimistic(
+        [
+          for (final d in downloads)
+            DroppedFile(name: d.fileName, bytes: d.bytes, mimeType: 'image/jpeg'),
+        ],
+        categoryTag,
+        extraTagsPerImage: [
+          for (final d in downloads) [d.sourceTag],
+        ],
+      );
+    } finally {
+      if (mounted) setState(() => _isImporting = false);
+    }
+  }
+
   /// Importe une liste de fichiers déposés via drag-and-drop OS dans
   /// la section [categoryTag]. Filtre les non-images (le drop d'un
   /// fichier vidéo ou PDF dans la section Photos serait incohérent et
@@ -423,8 +516,9 @@ class _PhotosTabState extends State<PhotosTab>
 
   Future<void> _persistPickedFilesOptimistic(
     List<DroppedFile> images,
-    String categoryTag,
-  ) async {
+    String categoryTag, {
+    List<List<String>>? extraTagsPerImage,
+  }) async {
     if (images.isEmpty) return;
 
     // Optimistic UI (fix 2026-05-15) : les tuiles photos s'affichent
@@ -457,7 +551,7 @@ class _PhotosTabState extends State<PhotosTab>
           name: f.name,
           title: simpleTitle,
           date: nowIso,
-          tags: [categoryTag],
+          tags: [categoryTag, ...?extraTagsPerImage?[i]],
           syncState: SyncState.pendingSync,
           categoryOrder: order,
         ),
@@ -502,7 +596,7 @@ class _PhotosTabState extends State<PhotosTab>
             bytes: compressed.bytes,
             fileName: fileName,
             title: temp.title,
-            tags: [categoryTag],
+            tags: temp.tags,
             categoryOrder: temp.categoryOrder,
           );
           if (!mounted) return;
@@ -603,12 +697,70 @@ class _PhotosTabState extends State<PhotosTab>
         .toList();
     final nextTags = <String>[...preserved, if (newTag != null) newTag];
     final order = newTag == null ? null : _nextOrderInCategory(newTag);
+    final fromTag = _visitSectionTagOf(doc);
     await _dataService.setDocumentVisitCategorization(
       documentId: doc.id,
       tags: nextTags,
       categoryOrder: order,
     );
     await _refresh();
+    if (fromTag != null) await _renumberDefaultTitles(fromTag);
+    if (newTag != null) await _renumberDefaultTitles(newTag);
+  }
+
+  /// Renumérote « Logement 1, 2, 3… » selon la position après un
+  /// déplacement, une suppression ou un changement de section. Seuls les
+  /// titres par défaut (« Section n ») changent : un titre saisi par
+  /// l'ergo n'est jamais touché. Le fichier lui-même ne change pas.
+  Future<void> _renumberDefaultTitles(String tag) async {
+    if (!mounted) return;
+    // Titre par défaut de n'importe quelle section (une photo déplacée
+    // de « Logement » vers « Sanitaires » prend aussi le bon nom).
+    final labels = kVisitPhotoTags
+        .map((t) => RegExp.escape(visitPhotoTagShortLabel(t)))
+        .join('|');
+    final pattern = RegExp('^(?:$labels) \\d+\$');
+    final photos = _photosForCategory(tag);
+    final renamed = <String, String>{};
+    for (var i = 0; i < photos.length; i++) {
+      final doc = photos[i];
+      if (doc.id.startsWith('temp_')) continue;
+      final current = doc.title.trim();
+      final expected = _buildSimplePhotoTitle(tag, i);
+      if (current == expected || !pattern.hasMatch(current)) continue;
+      try {
+        await _dataService.updateDocumentMetadata(
+          documentId: doc.id,
+          title: expected,
+          tags: doc.tags,
+        );
+        renamed[doc.id] = expected;
+      } catch (_) {
+        // Le renommage est cosmétique : on réessaiera au prochain changement.
+      }
+    }
+    if (!mounted || renamed.isEmpty) return;
+    ++_refreshGeneration;
+    setState(() {
+      _photos = _photos
+          .map(
+            (photo) => renamed.containsKey(photo.id)
+                ? photo.copyWith(
+                    title: renamed[photo.id],
+                    syncState: SyncState.pendingSync,
+                    updatedAt: DateTime.now().toIso8601String(),
+                  )
+                : photo,
+          )
+          .toList(growable: false);
+    });
+  }
+
+  String? _visitSectionTagOf(DocItem doc) {
+    for (final t in doc.tags) {
+      if (_isAnyVisitTag(t)) return t;
+    }
+    return null;
   }
 
   /// Supprime une photo SANS confirmation supplémentaire — la
@@ -617,8 +769,10 @@ class _PhotosTabState extends State<PhotosTab>
   /// d'entrée pour la suppression (ex. swipe-to-delete dans le grid),
   /// ajoute la confirmation côté caller.
   Future<void> _deletePhoto(DocItem doc) async {
+    final sectionTag = _visitSectionTagOf(doc);
     await _dataService.deleteDocument(doc.id);
     await _refresh();
+    if (sectionTag != null) await _renumberDefaultTitles(sectionTag);
   }
 
   void _previewPhotoReorder({
@@ -752,6 +906,7 @@ class _PhotosTabState extends State<PhotosTab>
       }
     }
     if (mounted && _unsavedOrders.isEmpty) await _refresh();
+    await _renumberDefaultTitles(tag);
   }
 
   void _showError(String message) {
@@ -1165,8 +1320,7 @@ class _PhotosTabState extends State<PhotosTab>
       builder: (context, candidates, rejected) {
         final hovering = candidates.isNotEmpty;
         return GestureDetector(
-          onTap: () =>
-              _captureFromSource(categoryTag: tag, source: ImageSource.gallery),
+          onTap: () => _showAddPhotoMenu(tag),
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 150),
             decoration: BoxDecoration(

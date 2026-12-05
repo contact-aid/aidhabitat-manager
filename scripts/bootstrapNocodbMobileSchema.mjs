@@ -26,6 +26,11 @@ const MOBILE_SCHEMA = [
       ['contenu_base64', 'LongText'],
       ['created_at', 'DateTime'],
       ['updated_at', 'DateTime'],
+      // Lien vers la copie Google Drive (cf. server/driveOffload.mjs).
+      ['drive_file_id', 'SingleLineText'],
+      ['drive_url', 'SingleLineText'],
+      ['drive_md5', 'SingleLineText'],
+      ['drive_synced_at', 'DateTime'],
     ],
   },
   {
