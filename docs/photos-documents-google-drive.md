@@ -75,3 +75,24 @@ npm run drive:offload -- --apply --purge --limit 20  # bascule : libère 20 docu
 
 Un rapport JSON est écrit dans `tmp/`. Commencer par une simulation, puis un
 petit lot, vérifier dans Drive, puis élargir.
+
+## Onglet Photos : « Depuis le Drive »
+
+- Le « + » d'une section propose : Prendre une photo, Photothèque de l'appareil,
+  Depuis le Drive (grisé hors connexion).
+- « Depuis le Drive » liste les images du dossier « 4 - Photos » du client
+  (`GET /api/drive-photos/:patientId`), avec vignettes
+  (`…/:fileId/thumbnail`). L'ergo touche les photos dans l'ordre voulu :
+  numéro 1 sur la première, retoucher retire et renumérote. « Ajouter (n) »
+  télécharge chaque photo en JPEG réduit à 2048 px (`…/:fileId/content`, les
+  HEIC passent par la vignette Google) et l'importe comme une photo prise sur
+  place, à la suite de la section, dans cet ordre. L'ordre se change ensuite
+  par glisser-déposer et reste mémorisé comme pour les autres photos.
+- Bouton « Ouvrir dans le Drive » dans le sélecteur : ouvre le dossier
+  « 4 - Photos » du client.
+- Chaque photo importée ainsi porte le tag `drive-source:<idFichier>`. La copie
+  Drive la relie à l'original (`linked_source`) au lieu d'en déposer un second
+  exemplaire. À la bascule, sa petite copie serveur est gardée
+  (`kept_drive_source`) : c'est la version réduite utilisée par le rapport.
+- Sécurité : le serveur vérifie l'accès au bénéficiaire, puis que le fichier
+  est rangé directement dans le dossier « 4 - Photos » de ce client.

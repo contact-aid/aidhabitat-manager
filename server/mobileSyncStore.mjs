@@ -974,7 +974,7 @@ const serializeMandateImport = createKeyedSerialExecutor();
 // Google Drive : créé à la demande depuis les variables d'environnement.
 // Sans identifiants Google, `drive` vaut null et rien ne change.
 let defaultDriveDeps;
-const getDefaultDriveDeps = () => {
+export const getDefaultDriveDeps = () => {
   if (defaultDriveDeps !== undefined) return defaultDriveDeps;
   try {
     const drive = createGoogleDriveClientFromEnv(process.env);

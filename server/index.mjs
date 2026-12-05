@@ -34,7 +34,8 @@ import { createKeyedSerialExecutor } from './keyedSerialExecutor.mjs';
 import { registerContextRoutes } from './contextRoutes.mjs';
 import { isTechnicianEmail } from './technicianProfiles.mjs';
 import { contextServerReference, contextRecordToSections } from './contextGuardedSync.mjs';
-import { createMobileSyncStore, NotePageMutationError } from './mobileSyncStore.mjs';
+import { createMobileSyncStore, getDefaultDriveDeps, NotePageMutationError } from './mobileSyncStore.mjs';
+import { createDrivePhotoPicker, sharpResizeToJpeg } from './drivePhotoPicker.mjs';
 import { noteSyncDiagnostics, safeNoteErrorCode } from './noteSyncDiagnostic.mjs';
 import { registerNoteBackupRoutes, captureSubmittedNoteBackup } from './noteBackupRoutes.mjs';
 import { createAirtableAdaptationReader, projectAirtableDossier, resolveAirtableLinks } from './airtableAdaptation.mjs';
@@ -299,7 +300,7 @@ app.use((req, res, next) => {
   // du mapping AcroForm côté Flutter.
   res.header(
     'Access-Control-Expose-Headers',
-    'Content-Disposition, X-Report-Stats, X-Saved-Doc-Uuid, X-Request-Id',
+    'Content-Disposition, X-Report-Stats, X-Saved-Doc-Uuid, X-Request-Id, X-Drive-File-Name, X-Drive-Source-Tag',
   );
   // The Flutter PWA runs in a crossOriginIsolated context
   // (COEP: credentialless + COOP: same-origin) so SharedArrayBuffer —
@@ -8125,6 +8126,62 @@ app.put('/api/visit-photo-order/:patientId', requireAuth, async (req, res, next)
     const order = await visitPhotoOrderStore.save(patientId, req.body || {});
     res.json({ success: true, error: null, data: { order } });
   } catch (error) { next(error); }
+});
+
+// Sélecteur « Depuis le Drive » : photos du dossier « 4 - Photos » du client.
+let drivePhotoPicker;
+const getDrivePhotoPicker = () => {
+  if (!drivePhotoPicker) {
+    const deps = getDefaultDriveDeps();
+    drivePhotoPicker = createDrivePhotoPicker({
+      drive: deps?.drive || null,
+      resolveFolders: deps?.resolveFolders || null,
+      resizeToJpeg: sharpResizeToJpeg,
+    });
+  }
+  return drivePhotoPicker;
+};
+
+const driveDossierIdForAccess = (access) => stringValue(field(access.dossierRecord, 'uuid_source')).trim();
+
+const sendDrivePickerError = (res, error, next) => {
+  if (error?.pickerError) {
+    res.status(error.status).json({ success: false, error: error.message, data: null });
+    return;
+  }
+  next(error);
+};
+
+app.get('/api/drive-photos/:patientId', requireAuth, async (req, res, next) => {
+  try {
+    const access = await resolveBeneficiaryAccess(req.appUser, req.params.patientId);
+    const listing = await getDrivePhotoPicker().listPhotos(driveDossierIdForAccess(access));
+    res.json({ success: true, error: null, data: listing });
+  } catch (error) { sendDrivePickerError(res, error, next); }
+});
+
+app.get('/api/drive-photos/:patientId/:fileId/thumbnail', requireAuth, async (req, res, next) => {
+  try {
+    const access = await resolveBeneficiaryAccess(req.appUser, req.params.patientId);
+    const thumb = await getDrivePhotoPicker().getThumbnail(
+      driveDossierIdForAccess(access), req.params.fileId, { size: req.query?.size },
+    );
+    res.set('Content-Type', thumb.mimeType);
+    res.set('Cache-Control', 'private, max-age=3600');
+    res.send(thumb.buffer);
+  } catch (error) { sendDrivePickerError(res, error, next); }
+});
+
+app.get('/api/drive-photos/:patientId/:fileId/content', requireAuth, async (req, res, next) => {
+  try {
+    const access = await resolveBeneficiaryAccess(req.appUser, req.params.patientId);
+    const photo = await getDrivePhotoPicker().getPhotoForImport(driveDossierIdForAccess(access), req.params.fileId);
+    res.set('Content-Type', photo.mimeType);
+    res.set('Cache-Control', 'private, no-store');
+    res.set('X-Drive-File-Name', encodeURIComponent(photo.fileName));
+    res.set('X-Drive-Source-Tag', photo.tag);
+    res.send(photo.buffer);
+  } catch (error) { sendDrivePickerError(res, error, next); }
 });
 
 app.post(

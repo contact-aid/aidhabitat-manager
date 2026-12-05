@@ -23,6 +23,7 @@ import '../../services/image_compressor.dart';
 import '../../services/media_cache_service.dart';
 import '../../services/sync_engine.dart';
 import '../../services/web_file_picker.dart';
+import 'drive_photo_picker.dart';
 
 /// Onglet « Photos » du relevé de visite — alimente la page 8 du
 /// rapport PDF (« Photos du logement »).
@@ -396,6 +397,81 @@ class _PhotosTabState extends State<PhotosTab>
     }
   }
 
+  /// Menu du « + » : appareil photo, photothèque de l'iPad, ou photos
+  /// déjà rangées dans le dossier « 4 - Photos » du client sur le Drive.
+  Future<void> _showAddPhotoMenu(String categoryTag) async {
+    if (_isImporting) return;
+    final choice = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (sheetContext) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(LucideIcons.camera),
+              title: const Text('Prendre une photo'),
+              onTap: () => Navigator.of(sheetContext).pop('camera'),
+            ),
+            ListTile(
+              leading: const Icon(LucideIcons.image),
+              title: const Text('Photothèque de l’appareil'),
+              onTap: () => Navigator.of(sheetContext).pop('gallery'),
+            ),
+            ListTile(
+              leading: const Icon(LucideIcons.hardDrive),
+              title: const Text('Depuis le Drive'),
+              subtitle: Text(
+                ConnectivityService().isOffline
+                    ? 'Indisponible hors connexion'
+                    : 'Dossier « 4 - Photos » du client',
+              ),
+              enabled: !ConnectivityService().isOffline,
+              onTap: () => Navigator.of(sheetContext).pop('drive'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || choice == null) return;
+    switch (choice) {
+      case 'camera':
+        await _captureFromSource(categoryTag: categoryTag, source: ImageSource.camera);
+      case 'gallery':
+        await _captureFromSource(categoryTag: categoryTag, source: ImageSource.gallery);
+      case 'drive':
+        await _importFromDrive(categoryTag);
+    }
+  }
+
+  /// Photos choisies dans le Drive, dans l'ordre où l'ergo les a touchées.
+  /// Chaque photo garde le tag `drive-source:<id>` : le serveur la relie à
+  /// l'original au lieu d'en recopier une dans le Drive.
+  Future<void> _importFromDrive(String categoryTag) async {
+    final base = _parseSectionTag(categoryTag)?.baseTag ?? categoryTag;
+    final downloads = await showDrivePhotoPicker(
+      context: context,
+      patientId: widget.dossier.patient.id,
+      sectionLabel: visitPhotoTagShortLabel(base),
+    );
+    if (!mounted || downloads == null || downloads.isEmpty) return;
+    setState(() => _isImporting = true);
+    try {
+      await _persistPickedFilesOptimistic(
+        [
+          for (final d in downloads)
+            DroppedFile(name: d.fileName, bytes: d.bytes, mimeType: 'image/jpeg'),
+        ],
+        categoryTag,
+        extraTagsPerImage: [
+          for (final d in downloads) [d.sourceTag],
+        ],
+      );
+    } finally {
+      if (mounted) setState(() => _isImporting = false);
+    }
+  }
+
   /// Importe une liste de fichiers déposés via drag-and-drop OS dans
   /// la section [categoryTag]. Filtre les non-images (le drop d'un
   /// fichier vidéo ou PDF dans la section Photos serait incohérent et
@@ -423,8 +499,9 @@ class _PhotosTabState extends State<PhotosTab>
 
   Future<void> _persistPickedFilesOptimistic(
     List<DroppedFile> images,
-    String categoryTag,
-  ) async {
+    String categoryTag, {
+    List<List<String>>? extraTagsPerImage,
+  }) async {
     if (images.isEmpty) return;
 
     // Optimistic UI (fix 2026-05-15) : les tuiles photos s'affichent
@@ -457,7 +534,7 @@ class _PhotosTabState extends State<PhotosTab>
           name: f.name,
           title: simpleTitle,
           date: nowIso,
-          tags: [categoryTag],
+          tags: [categoryTag, ...?extraTagsPerImage?[i]],
           syncState: SyncState.pendingSync,
           categoryOrder: order,
         ),
@@ -502,7 +579,7 @@ class _PhotosTabState extends State<PhotosTab>
             bytes: compressed.bytes,
             fileName: fileName,
             title: temp.title,
-            tags: [categoryTag],
+            tags: temp.tags,
             categoryOrder: temp.categoryOrder,
           );
           if (!mounted) return;
@@ -1165,8 +1242,7 @@ class _PhotosTabState extends State<PhotosTab>
       builder: (context, candidates, rejected) {
         final hovering = candidates.isNotEmpty;
         return GestureDetector(
-          onTap: () =>
-              _captureFromSource(categoryTag: tag, source: ImageSource.gallery),
+          onTap: () => _showAddPhotoMenu(tag),
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 150),
             decoration: BoxDecoration(

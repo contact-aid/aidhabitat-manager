@@ -16,6 +16,7 @@
 // garde le lien Drive (`drive_file_id`, `drive_url`). L'app continue de lire
 // le fichier via l'API, qui va le chercher dans Drive.
 
+import { driveSourceFileIdFromTags } from './drivePhotoPicker.mjs';
 import { md5Hex } from './googleDrive.mjs';
 import { driveCategoryForDocument, pickDriveFolder } from './driveFolders.mjs';
 
@@ -131,6 +132,10 @@ export const createDriveOffloader = ({
     const fileName = str(field(record, 'nom_fichier')) || 'document.bin';
     const mimeType = str(field(record, 'mime_type')) || 'application/octet-stream';
     const existingDriveId = str(field(record, 'drive_file_id'));
+    let tags = [];
+    try { tags = JSON.parse(str(field(record, 'tags_json')) || '[]'); } catch { tags = []; }
+    // Photo choisie dans le Drive depuis l'app : l'original y est déjà.
+    const driveSourceId = driveSourceFileIdFromTags(tags);
 
     if (existingDriveId) {
       // Déjà copié dans Drive. En phase parallèle, on garde la copie serveur.
@@ -144,6 +149,11 @@ export const createDriveOffloader = ({
       const remote = await drive.getFile(existingDriveId);
       if (!remote || remote.trashed || remote.md5Checksum !== md5Hex(localBuffer)
         || Number(remote.size) !== localBuffer.length) {
+        // La copie de l'app est une version réduite de l'original Drive :
+        // elle reste sur le serveur (quelques centaines de Ko).
+        if (driveSourceId && driveSourceId === existingDriveId && remote && !remote.trashed) {
+          return { status: 'kept_drive_source', driveFileId: existingDriveId };
+        }
         return { status: 'verify_failed', driveFileId: existingDriveId };
       }
       if (dryRun) return { status: 'would_purge', driveFileId: existingDriveId, bytes: localBuffer.length };
@@ -156,8 +166,25 @@ export const createDriveOffloader = ({
       return { status: 'skipped_mandat' };
     }
 
-    let tags = [];
-    try { tags = JSON.parse(str(field(record, 'tags_json')) || '[]'); } catch { tags = []; }
+    if (driveSourceId) {
+      const source = await drive.getFile(driveSourceId).catch(() => null);
+      if (source && !source.trashed) {
+        if (dryRun) return { status: 'would_link_source', driveFileId: source.id };
+        const latest = await readDocument(documentUuid);
+        if (!latest || latest === 'duplicate' || str(field(latest, 'drive_file_id'))) {
+          return { status: 'changed_during_upload', driveFileId: source.id };
+        }
+        await updateRecord(documentsTableId, latest.id, {
+          drive_file_id: source.id,
+          drive_url: str(source.webViewLink),
+          drive_md5: str(source.md5Checksum),
+          drive_synced_at: now(),
+        });
+        return { status: 'linked_source', driveFileId: source.id };
+      }
+      // Original supprimé du Drive entre-temps : copie normale ci-dessous.
+    }
+
     const category = driveCategoryForDocument({ mimeType, fileName, tags });
     const folders = await resolveFolders(str(field(record, 'dossier_id')));
     const folderId = pickDriveFolder(folders, category);

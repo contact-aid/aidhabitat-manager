@@ -183,6 +183,46 @@ export const createGoogleDriveClient = ({
       return files;
     },
 
+    /** Images directement dans un dossier (sélecteur « Depuis le Drive »). */
+    async listFolderImages(folderId, { max = 500 } = {}) {
+      const q = `'${String(folderId).replace(/'/g, "\\'")}' in parents and trashed=false and mimeType contains 'image/'`;
+      const fields = 'nextPageToken,files(id,name,mimeType,size,md5Checksum,createdTime,modifiedTime,thumbnailLink,webViewLink,parents,imageMediaMetadata(width,height,time,rotation))';
+      const files = [];
+      let pageToken = '';
+      do {
+        const response = await request(
+          `${API}/files?q=${encodeURIComponent(q)}&supportsAllDrives=true&includeItemsFromAllDrives=true`
+          + `&orderBy=createdTime desc&fields=${encodeURIComponent(fields)}&pageSize=200${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`,
+        );
+        const payload = await response.json();
+        files.push(...(Array.isArray(payload.files) ? payload.files : []));
+        pageToken = payload.nextPageToken || '';
+      } while (pageToken && files.length < max);
+      return files.slice(0, max);
+    },
+
+    /** Métadonnées d'une image, avec son dossier parent et sa vignette. */
+    async getImageFile(fileId) {
+      const response = await request(
+        `${API}/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`
+        + '&fields=id,name,mimeType,size,md5Checksum,parents,trashed,thumbnailLink,webViewLink',
+      );
+      return response.json();
+    },
+
+    /** Télécharge une vignette Google (lien thumbnailLink) avec le jeton Drive. */
+    async downloadThumbnail(thumbnailLink, size = 400) {
+      const url = String(thumbnailLink || '').replace(/=s\d+(-[a-z0-9-]+)?$/i, `=s${size}`);
+      if (!/^https:\/\/[a-z0-9.-]+\.(googleusercontent|google)\.com\//i.test(url)) {
+        throw new Error('Lien de vignette Drive inattendu');
+      }
+      const response = await request(url, { redirect: 'follow' });
+      return {
+        buffer: Buffer.from(await response.arrayBuffer()),
+        mimeType: response.headers.get('content-type') || 'image/jpeg',
+      };
+    },
+
     async downloadFile(fileId) {
       const response = await request(
         `${API}/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`,
