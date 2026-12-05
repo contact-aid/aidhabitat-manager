@@ -24,6 +24,40 @@ VISIT_ASSISTANT_ENABLED=true
 
 Puis **Deploy** : une variable n'est appliquée qu'au redémarrage du conteneur.
 
+## Parole → texte dédiée (Voxtral par défaut)
+
+Avec `AI_PROVIDER=anthropic`, chaque bloc de 90 s part sur l'endpoint de
+transcription d'OpenRouter (`/api/v1/audio/transcriptions`) avec
+**Voxtral Mini Transcribe 3** (Mistral), en français, sans prompt (rien à
+recracher sur un bloc silencieux), avec `zdr: true`, `data_collection: deny` et
+sans repli vers un autre fournisseur. Si cet endpoint échoue (hors crédits
+épuisés), le bloc est transcrit par Gemini comme avant, et le serveur journalise
+`Parole → texte indisponible, repli…`.
+
+Choix (déc. 2026, classement Artificial Analysis) : Voxtral Mini Transcribe 3
+fait 2,2 % d'erreurs de mots, contre 4,6 % pour Whisper large v3 turbo, pour
+environ 0,30 $ par visite d'1 h 30 (Whisper turbo : 0,02 $). Mistral est une
+société européenne, ce qui compte pour des données de santé.
+
+`VISIT_STT_MODEL=<modèle>` en choisit un autre ; `VISIT_STT_MODEL=none` revient à
+Gemini seul.
+
+| Modèle | Prix OpenRouter (déc. 2026) |
+|---|---|
+| `mistralai/voxtral-mini-transcribe-3-0` | ≈ 0,21 $ / heure |
+| `mistralai/voxtral-mini-transcribe` | ≈ 0,18 $ / heure |
+| `openai/whisper-large-v3-turbo` | ≈ 0,01 $ / heure |
+
+`VISIT_STT_DIARIZE=true` demande en plus les voix (`verbose_json`), si le
+modèle sait le faire ; sinon OpenRouter répond 400 et le bloc échoue. Les
+crédits de sous-titres que Whisper invente parfois sur du silence
+(« Sous-titres réalisés par la communauté d'Amara.org »…) sont retirés.
+
+Avant de choisir, `tools/compare-visit-stt.sh` rejoue des blocs de vraies
+visites déjà transcrites par OpenAI avec chaque modèle candidat (lecture seule,
+conteneur temporaire) et affiche écart de mots, nombres retrouvés, répétitions
+et coût par heure.
+
 ## Comportement
 
 - Claude Opus 5.5 réfléchit toujours ; l'effort par tâche règle la profondeur.

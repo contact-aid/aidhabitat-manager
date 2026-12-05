@@ -7558,11 +7558,22 @@ app.patch('/api/beneficiaires/:patientId', requireAuth, async (req, res, next) =
         try { entries = JSON.parse(rawOccupants); } catch { return source; }
         if (!Array.isArray(entries) || entries.some(entry => !entry || typeof entry !== 'object')) return source;
         const normalized = JSON.parse(mapBeneficiaryUpdatesToFields({ occupants: entries }, references).occupants_json);
-        return { ...source, occupants_json: JSON.stringify(entries.map((entry, index) => {
-          const combined = { ...entry, ...normalized[index] };
-          if (combined.fiscalRevenue == null) delete combined.fiscalRevenue;
-          return combined;
-        })) };
+        // Once a list is stored, clients only ever receive that list: the
+        // legacy second-occupant columns are invisible to them. A leftover
+        // value there (e.g. an import that put a single woman's birth date
+        // in Madame's column) can be neither confirmed nor cleared by any
+        // client and blocked every later second-occupant entry. Compare
+        // those columns as the list shows them; the stored row is untouched.
+        const second = normalized[1];
+        return { ...source,
+          prenom_occupant_2: nullableString(second?.firstName ?? null),
+          nom_occupant_2: nullableString(second?.lastName ?? null),
+          date_naissance_madame: nullableString(second?.birthDate ?? null),
+          occupants_json: JSON.stringify(entries.map((entry, index) => {
+            const combined = { ...entry, ...normalized[index] };
+            if (combined.fiscalRevenue == null) delete combined.fiscalRevenue;
+            return combined;
+          })) };
       }
       const mappedRecord = { fields: source };
       return {
