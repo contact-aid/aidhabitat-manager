@@ -697,12 +697,70 @@ class _PhotosTabState extends State<PhotosTab>
         .toList();
     final nextTags = <String>[...preserved, if (newTag != null) newTag];
     final order = newTag == null ? null : _nextOrderInCategory(newTag);
+    final fromTag = _visitSectionTagOf(doc);
     await _dataService.setDocumentVisitCategorization(
       documentId: doc.id,
       tags: nextTags,
       categoryOrder: order,
     );
     await _refresh();
+    if (fromTag != null) await _renumberDefaultTitles(fromTag);
+    if (newTag != null) await _renumberDefaultTitles(newTag);
+  }
+
+  /// Renumérote « Logement 1, 2, 3… » selon la position après un
+  /// déplacement, une suppression ou un changement de section. Seuls les
+  /// titres par défaut (« Section n ») changent : un titre saisi par
+  /// l'ergo n'est jamais touché. Le fichier lui-même ne change pas.
+  Future<void> _renumberDefaultTitles(String tag) async {
+    if (!mounted) return;
+    // Titre par défaut de n'importe quelle section (une photo déplacée
+    // de « Logement » vers « Sanitaires » prend aussi le bon nom).
+    final labels = kVisitPhotoTags
+        .map((t) => RegExp.escape(visitPhotoTagShortLabel(t)))
+        .join('|');
+    final pattern = RegExp('^(?:$labels) \\d+\$');
+    final photos = _photosForCategory(tag);
+    final renamed = <String, String>{};
+    for (var i = 0; i < photos.length; i++) {
+      final doc = photos[i];
+      if (doc.id.startsWith('temp_')) continue;
+      final current = doc.title.trim();
+      final expected = _buildSimplePhotoTitle(tag, i);
+      if (current == expected || !pattern.hasMatch(current)) continue;
+      try {
+        await _dataService.updateDocumentMetadata(
+          documentId: doc.id,
+          title: expected,
+          tags: doc.tags,
+        );
+        renamed[doc.id] = expected;
+      } catch (_) {
+        // Le renommage est cosmétique : on réessaiera au prochain changement.
+      }
+    }
+    if (!mounted || renamed.isEmpty) return;
+    ++_refreshGeneration;
+    setState(() {
+      _photos = _photos
+          .map(
+            (photo) => renamed.containsKey(photo.id)
+                ? photo.copyWith(
+                    title: renamed[photo.id],
+                    syncState: SyncState.pendingSync,
+                    updatedAt: DateTime.now().toIso8601String(),
+                  )
+                : photo,
+          )
+          .toList(growable: false);
+    });
+  }
+
+  String? _visitSectionTagOf(DocItem doc) {
+    for (final t in doc.tags) {
+      if (_isAnyVisitTag(t)) return t;
+    }
+    return null;
   }
 
   /// Supprime une photo SANS confirmation supplémentaire — la
@@ -711,8 +769,10 @@ class _PhotosTabState extends State<PhotosTab>
   /// d'entrée pour la suppression (ex. swipe-to-delete dans le grid),
   /// ajoute la confirmation côté caller.
   Future<void> _deletePhoto(DocItem doc) async {
+    final sectionTag = _visitSectionTagOf(doc);
     await _dataService.deleteDocument(doc.id);
     await _refresh();
+    if (sectionTag != null) await _renumberDefaultTitles(sectionTag);
   }
 
   void _previewPhotoReorder({
@@ -846,6 +906,7 @@ class _PhotosTabState extends State<PhotosTab>
       }
     }
     if (mounted && _unsavedOrders.isEmpty) await _refresh();
+    await _renumberDefaultTitles(tag);
   }
 
   void _showError(String message) {
