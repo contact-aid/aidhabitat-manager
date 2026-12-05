@@ -9,7 +9,7 @@ import { createKeyedSerialExecutor } from './keyedSerialExecutor.mjs';
 import { callNocoTool, requestConditionalNocodbRest } from './nocodbMcpClient.mjs';
 import { createGoogleDriveClientFromEnv } from './googleDrive.mjs';
 import { createDriveFolderResolver } from './driveFolders.mjs';
-import { createDriveOffloader, hasDriveColumns, isDriveOffloadEnabled } from './driveOffload.mjs';
+import { createDriveOffloader, DRIVE_DOCUMENT_FIELDS, hasDriveColumns, isDriveOffloadEnabled } from './driveOffload.mjs';
 import { notePageReadFields } from './notePageFields.mjs';
 import { isIndependentNote, stampNoteInitialization, readNoteDrawing } from './independentNotes.mjs';
 
@@ -1005,6 +1005,34 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
     return documentFieldNamesPromise;
   };
   const driveColumnsReady = async () => Boolean(driveDeps) && hasDriveColumns(await getDocumentFieldNames());
+  // Ajoute à mobile_documents les colonnes drive_* manquantes (ajout seul,
+  // aucune donnée modifiée). Appelé uniquement quand la copie Drive est
+  // activée (DRIVE_OFFLOAD_ENABLED), une fois par démarrage.
+  let ensureDriveColumnsPromise = null;
+  const ensureDriveColumns = () => {
+    if (!ensureDriveColumnsPromise) {
+      ensureDriveColumnsPromise = (async () => {
+        const existing = await getDocumentFieldNames();
+        if (existing.size === 0) throw new Error('Schéma mobile_documents illisible');
+        const missing = DRIVE_DOCUMENT_FIELDS.filter(([name]) => !existing.has(name));
+        for (const [name, uidt] of missing) {
+          await requestConditionalNocodbRest({
+            method: 'POST',
+            path: `/api/v2/meta/tables/${encodeURIComponent(String(documentsTableId))}/columns`,
+            body: { title: name, column_name: name, uidt },
+          });
+          console.info(`[drive] colonne ${name} ajoutée à mobile_documents`);
+        }
+        documentFieldNamesPromise = null;
+        return missing.map(([name]) => name);
+      })().catch((error) => {
+        ensureDriveColumnsPromise = null;
+        documentFieldNamesPromise = null;
+        throw error;
+      });
+    }
+    return ensureDriveColumnsPromise;
+  };
   const driveOffloader = driveDeps ? createDriveOffloader({
     queryAll, updateRecord, deleteRecord, documentsTableId, documentChunksTableId,
     drive: driveDeps.drive, resolveFolders: driveDeps.resolveFolders, getDocumentFieldNames,
@@ -2090,7 +2118,8 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
     if (!driveOffloader || !isDriveOffloadEnabled() || !uuid || driveInFlight.has(uuid)) return;
     driveInFlight.add(uuid);
     setTimeout(() => {
-      driveOffloader.offloadDocument(uuid)
+      ensureDriveColumns()
+        .then(() => driveOffloader.offloadDocument(uuid))
         .then((result) => {
           if (!['offloaded', 'copied', 'already', 'no_folder', 'skipped_mandat'].includes(result.status)) {
             console.warn(`[drive] document ${uuid} non envoyé : ${result.status}`);
@@ -2107,6 +2136,7 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
   };
   return { ...adapter,
     driveOffloader,
+    ensureDriveColumns,
     upsertDocument: (payload) => stringValue(payload.documentLocalId).startsWith('doc_mandat_')
       ? serializeMandateImport(JSON.stringify([documentsTableId, payload.patientId, payload.documentLocalId]),
         () => adapter.upsertDocument(payload))

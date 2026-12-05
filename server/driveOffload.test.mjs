@@ -281,3 +281,26 @@ test('client Drive : jeton de compte de service signé puis envoi en deux temps'
   assert.equal(requests[1].init.headers.Authorization, 'Bearer tok');
   assert.equal(requests.filter((r) => r.url.includes('oauth2')).length, 1);
 });
+
+test('activation : les colonnes drive_* manquantes sont ajoutées, sans rien d’autre', async () => {
+  const { createNocodbStoreAdapter } = await import('./mobileSyncStore.mjs');
+  let fields = ['uuid_source', 'contenu_base64', 'drive_file_id'];
+  const posted = [];
+  const adapter = createNocodbStoreAdapter({
+    absoluteUrl: (v) => v, documentsTableId: 'tblDocs', documentChunksTableId: 'tblChunks', notePagesTableId: 'tblNotes',
+    driveDeps: { drive: fakeDrive(), resolveFolders: async () => null },
+    io: {
+      queryAll: async () => [], createRecord: async () => ({}), updateRecord: async () => {}, deleteRecord: async () => {},
+      callNocoTool: async (name) => (name === 'getTableSchema' ? { fields: fields.map((title) => ({ title })) } : null),
+      requestConditionalNocodbRest: async ({ method, path, body }) => {
+        posted.push({ method, path, body });
+        fields = [...fields, body.title];
+        return {};
+      },
+    },
+  });
+  const added = await adapter.ensureDriveColumns();
+  assert.deepEqual(added, ['drive_url', 'drive_md5', 'drive_synced_at']);
+  assert.ok(posted.every((p) => p.method === 'POST' && p.path === '/api/v2/meta/tables/tblDocs/columns'));
+  assert.equal(posted.find((p) => p.body.title === 'drive_synced_at').body.uidt, 'DateTime');
+});
