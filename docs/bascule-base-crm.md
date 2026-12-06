@@ -32,10 +32,29 @@ Garanties :
   `crm_client_id`, `crm_logement_id`, `crm_intervenant_id`). Aucune colonne n'est ajoutée
   aux tables du CRM pendant l'essai.
 
+Les colonnes que NocoDB nomme lui-même en créant une relation (le côté « appartient à »,
+les clés étrangères comme `beneficiaires_id`) sont renommées comme dans la source, car l'API
+les lit par leur nom. Celles qui ne peuvent pas l'être apparaissent dans `missingColumns` du
+rapport. Les lookups et cumuls dont les options ne se traduisent pas sont signalés « à recréer
+à la main ».
+
 Rattachement : un dossier ergo `crm:<n>` va au dossier CRM n ; un dossier `airtable:rec…` va au
 dossier CRM dont « Identifiant Airtable » est le même. Le client et le logement suivent le
 dossier CRM. Un ergothérapeute est relié à l'intervenant de même e-mail. Les dossiers non
 reliés sont listés par `sync`.
+
+## Routes NocoDB utilisées
+
+Sur le serveur NocoDB d'Aid'Habitat (version 2026.11.0), les tables de la base CRM ne
+répondent qu'aux routes où la base figure dans le chemin : `/api/v3/meta/bases/<base>/…` et
+`/api/v3/data/<base>/<table>/…` (le CRM les utilise aussi). Les routes v2 « par table seule »
+(`/api/v2/tables/<table>/records`, `/api/v2/meta/tables/<table>`) y répondent 404.
+L'outil passe donc entièrement par la v3, pour la base ergo comme pour la base CRM.
+
+**Conséquence pour la bascule** : l'API ergo appelle aujourd'hui les routes v2 par table seule
+(et quelques routes v1 `bulk`). Branchée telle quelle sur la base CRM, elle recevrait des 404.
+Avant la bascule, sa couche d'accès à NocoDB doit passer aux routes avec la base dans le chemin,
+puis être essayée sur la staging. C'est un chantier à part, à faire avant l'étape « Bascule ».
 
 ## Réglages
 
@@ -76,6 +95,11 @@ reliés sont listés par `sync`.
    tables mobiles. Arrêter la copie horaire.
 6. Retour arrière : remettre les anciens réglages. Les écritures faites entre-temps dans la
    base CRM seraient à recopier à la main.
+
+Les colonnes `crm_*` restent vides tant que les anciens dossiers Airtable ne sont pas importés
+dans le CRM (au 6 décembre 2026 : 12 dossiers dans le CRM, aucun « Identifiant Airtable »).
+Renan a décidé que cet import serait la dernière étape du projet ; la copie et la bascule
+n'en dépendent pas.
 
 Le bouton « Actualiser » (lecture d'Airtable) n'a rien à changer : il écrit dans la base que
 l'API utilise.

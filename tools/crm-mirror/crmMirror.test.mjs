@@ -6,7 +6,7 @@ import {
   SOURCE_UPDATED_AT, assertWritableTarget, crmDossierKey, diffRows, isScalarColumn, matchCrmDossier,
   indexCrmDossiers, matchIntervenant, mirrorRow, planTable,
 } from './mirrorLib.mjs';
-import { mirrorBase, readOnlyBase } from './nocodbRest.mjs';
+import { fromV3Field, mirrorBase, readOnlyBase, toV3Field } from './nocodbRest.mjs';
 
 // Base NocoDB en mémoire, avec les mêmes méthodes que nocodbRest.mjs.
 function memoryBase(baseId, tables = []) {
@@ -28,7 +28,11 @@ function memoryBase(baseId, tables = []) {
     },
     async links(tableId, columnId, rowId) { return [...(linkStore.get(key(tableId, columnId, rowId)) || [])]; },
     async createTable(title, columns) { const id = `t${nextId++}`; state.set(id, { id, title, columns: [...columns], rows: [] }); return { id }; },
-    async createColumn(tableId, column) { state.get(tableId).columns.push({ id: `c${nextId++}`, ...column }); },
+    async createColumn(tableId, column) {
+      const colOptions = column.childId ? { type: column.type, fk_related_model_id: column.childId } : undefined;
+      state.get(tableId).columns.push({ id: `c${nextId++}`, ...column, ...(colOptions ? { colOptions } : {}) });
+    },
+    async renameColumn(tableId, columnId, title) { state.get(tableId).columns.find((c) => c.id === columnId).title = title; },
     async insert(tableId, rows) { state.get(tableId).rows.push(...rows.map((row) => ({ ...row }))); return rows.map(({ Id }) => ({ Id })); },
     async update(tableId, rows) {
       const table = state.get(tableId);
@@ -61,7 +65,7 @@ const sourceTables = () => [
   {
     id: 'mDoss', title: '📁 dossiers',
     columns: [col('Id', 'ID', { pk: true }), col('uuid_source'), col('beneficiaires_id', 'Number'), col('status', 'SingleSelect', {
-      colOptions: { options: [{ id: 'x', title: 'À visiter', color: '#fff' }] } })],
+      options: { choices: [{ id: 'x', title: 'À visiter', color: '#fff' }] } })],
     rows: [
       { Id: 11, CreatedAt: '2026-11-01', UpdatedAt: '2026-11-05', uuid_source: 'airtable:recAAAAAAAAAAAAAA', beneficiaires_id: 4, status: 'À visiter' },
       { Id: 12, CreatedAt: '2026-11-03', UpdatedAt: '2026-11-03', uuid_source: 'crm:77', beneficiaires_id: 9, status: 'À visiter' },
@@ -86,7 +90,7 @@ test('le plan nomme les tables « Ergo - » et ajoute les colonnes de rattacheme
   const titles = plan.columnsToCreate.map((c) => c.title);
   assert.deepEqual(titles, ['uuid_source', 'beneficiaires_id', 'status', 'ergo_source_updated_at', 'ergo_source_created_at',
     'crm_dossier_id', 'crm_logement_id', 'crm_client_id']);
-  assert.deepEqual(plan.columnsToCreate[2].colOptions, { options: [{ title: 'À visiter', color: '#fff' }] });
+  assert.deepEqual(plan.columnsToCreate[2].options, { choices: [{ title: 'À visiter', color: '#fff' }] });
 });
 
 test('diffRows repère créations, modifications et suppressions', () => {
@@ -140,14 +144,15 @@ test('mirrorBase refuse d’écrire dans une table du CRM ; readOnlyBase n’a a
   const request = async (method, path) => {
     calls.push(`${method} ${path}`);
     if (path.endsWith('/tables')) return { list: [{ id: 'crmDossiers', title: 'Dossiers' }, { id: 'mir', title: 'Ergo - x' }] };
-    return { list: [] };
+    return { records: [] };
   };
   const target = mirrorBase(request, 'crm');
   await target.tables();
   await assert.rejects(() => target.update('crmDossiers', [{ Id: 1 }]), /hors des tables/);
   await assert.rejects(() => target.createTable('Dossiers', []), /hors des tables/);
   await target.update('mir', [{ Id: 1 }]);
-  assert.deepEqual(calls.filter((call) => !call.startsWith('GET')), ['PATCH /api/v2/tables/mir/records']);
+  assert.deepEqual(calls.filter((call) => !call.startsWith('GET')), ['PATCH /api/v3/data/crm/mir/records']);
+  assert.equal(calls[0], 'GET /api/v3/meta/bases/crm/tables');
   const source = readOnlyBase(request, 'src');
   assert.equal(source.insert, undefined);
   assert.equal(source.update, undefined);
@@ -217,4 +222,55 @@ test('la copie s’arrête si NocoDB ne garde pas l’Id', async () => {
   plan = await buildPlan({ source, target, tableKeys: keys });
   target.insert = async (_tableId, rows) => rows.map((_, i) => ({ Id: 1000 + i }));
   await assert.rejects(() => syncTable({ table: plan.tables[0], source, target }), /Id non conservé/);
+});
+
+test('traduction des champs v3 : relations om/mo, options sans identifiants', () => {
+  assert.deepEqual(fromV3Field({ id: 'f1', title: 'logements', type: 'Links', system: false,
+    options: { relation_type: 'om', related_table_id: 'tL' } }).colOptions, { type: 'hm', fk_related_model_id: 'tL' });
+  assert.equal(fromV3Field({ id: 'f2', title: 'beneficiaire', type: 'Links', options: { relation_type: 'mo', related_table_id: 'tB' } }).colOptions.type, 'bt');
+  assert.equal(fromV3Field({ id: 'f3', title: 'Id', type: 'ID', system: true }).pk, true);
+  assert.deepEqual(toV3Field({ title: 'logements', uidt: 'LinkToAnotherRecord', type: 'hm', childId: 'tL2' }),
+    { title: 'logements', type: 'Links', options: { relation_type: 'om', related_table_id: 'tL2' } });
+  assert.deepEqual(toV3Field({ title: 'statut', uidt: 'SingleSelect', options: { choices: [{ id: 'x', title: 'A', color: '#000' }] } }),
+    { title: 'statut', type: 'SingleSelect', options: { choices: [{ title: 'A', color: '#000' }] } });
+  assert.deepEqual(toV3Field({ title: 'f', uidt: 'Formula', formula_raw: '{a}' }), { title: 'f', type: 'Formula', options: { formula: '{a}' } });
+});
+
+test('les lectures v3 suivent la pagination « next » et aplatissent les enregistrements', async () => {
+  const pages = {
+    first: { records: [{ id: 1, fields: { nom: 'a' } }], next: 'https://n.example/api/v3/data/b/t/records?page=2' },
+    second: { records: [{ id: 2, id_fields: { Id: 2 }, fields: { nom: 'b' } }], next: null },
+  };
+  const request = async (_method, path) => (path.includes('page=2') ? pages.second : pages.first);
+  const rows = await readOnlyBase(request, 'b').rows('t', { fields: ['Id', 'nom'] });
+  assert.deepEqual(rows, [{ nom: 'a', Id: 1 }, { nom: 'b', Id: 2 }]);
+});
+
+test('la copie refuse de tourner sans dates de modification lisibles', async () => {
+  const tables = sourceTables();
+  for (const row of tables[0].rows) { delete row.UpdatedAt; delete row.CreatedAt; }
+  const source = memoryBase('src', tables);
+  const target = memoryBase('crm', []);
+  let plan = await buildPlan({ source, target, tableKeys: keys });
+  await applySchema({ plan, source, target });
+  plan = await buildPlan({ source, target, tableKeys: keys });
+  await assert.rejects(() => syncTable({ table: plan.tables[0], source, target }), /dates de modification illisibles/);
+});
+
+test('les colonnes nommées par NocoDB reprennent le nom de la source', async () => {
+  const { alignGeneratedColumns } = await import('./mirrorEngine.mjs');
+  const source = memoryBase('src', [
+    { id: 's1', title: 'logements', columns: [col('beneficiaires_id', 'ForeignKey', { system: true }),
+      col('beneficiaire', 'Links', { colOptions: { type: 'bt', fk_related_model_id: 's2' } })], rows: [] },
+    { id: 's2', title: 'beneficiaires', columns: [], rows: [] },
+  ]);
+  const target = memoryBase('crm', [
+    { id: 't1', title: 'Ergo - logements', columns: [{ id: 'k1', title: 'Ergo_beneficiaires_id', uidt: 'ForeignKey' },
+      { id: 'k2', title: 'Ergo - beneficiaires', uidt: 'Links', colOptions: { type: 'bt', fk_related_model_id: 't2' } }], rows: [] },
+    { id: 't2', title: 'Ergo - beneficiaires', columns: [], rows: [] },
+  ]);
+  const plan = { tables: [{ sourceTableId: 's1', targetTableId: 't1', targetTitle: 'Ergo - logements' },
+    { sourceTableId: 's2', targetTableId: 't2', targetTitle: 'Ergo - beneficiaires' }] };
+  await alignGeneratedColumns({ plan, source, target, targetIdBySource: new Map([['s1', 't1'], ['s2', 't2']]) });
+  assert.deepEqual((await target.table('t1')).columns.map((c) => c.title), ['beneficiaires_id', 'beneficiaire']);
 });

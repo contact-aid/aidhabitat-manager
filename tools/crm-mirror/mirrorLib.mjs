@@ -22,7 +22,7 @@ const VIRTUAL_UIDTS = new Set([
   'QrCode', 'Barcode', 'Count',
 ]);
 const SYSTEM_UIDTS = new Set([
-  'ID', 'CreatedTime', 'LastModifiedTime', 'CreatedBy', 'LastModifiedBy', 'Order', 'ForeignKey',
+  'ID', 'CreatedTime', 'LastModifiedTime', 'CreatedBy', 'LastModifiedBy', 'Order', 'ForeignKey', 'Meta', 'Deleted',
 ]);
 const SYSTEM_TITLES = new Set(['id', 'createdat', 'updatedat', 'created_at', 'updated_at', 'nc_order']);
 
@@ -39,16 +39,12 @@ export function isScalarColumn(column) {
   return !SYSTEM_TITLES.has(norm(column.title));
 }
 
-/** Définition de colonne à créer dans la table copiée, sans identifiants de la source. */
+/** Définition de colonne à créer dans la table copiée : titre, type et options, sans identifiants. */
 export function scalarColumnDefinition(column) {
-  const definition = { title: column.title, column_name: column.column_name || undefined, uidt: column.uidt };
-  for (const key of ['dt', 'dtxp', 'dtxs', 'np', 'ns', 'meta']) {
-    if (column[key] !== undefined && column[key] !== null && column[key] !== '') definition[key] = column[key];
-  }
-  const options = column.colOptions?.options;
-  if (Array.isArray(options) && ['SingleSelect', 'MultiSelect'].includes(column.uidt)) {
-    definition.colOptions = { options: options.map(({ title, color }) => ({ title, color })) };
-  }
+  const definition = { title: column.title, uidt: column.uidt };
+  const options = column.options && typeof column.options === 'object' ? structuredClone(column.options) : null;
+  if (options?.choices) options.choices = options.choices.map(({ title, color }) => ({ title, color }));
+  if (options && Object.keys(options).length) definition.options = options;
   return definition;
 }
 

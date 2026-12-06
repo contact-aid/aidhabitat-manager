@@ -115,13 +115,15 @@ if (command === 'plan') {
   const missing = plan.tables.filter((table) => !table.targetTableId).map((table) => table.targetTitle);
   if (missing.length) fail(`tables absentes de la base CRM, lancer « schema --apply » : ${missing.join(', ')}`);
   const dossiersTable = plan.tables.find((table) => table.tableKey === 'dossiers');
-  const [crmDossiers, crmLogements, crmIntervenants, ergoDossiers] = await Promise.all([
+  const logementsTable = plan.tables.find((table) => table.tableKey === 'logements');
+  const [crmDossiers, crmLogements, crmIntervenants, ergoDossiers, ergoLogements] = await Promise.all([
     crm.rows(crmTables.dossiers, { fields: ['Id', 'Identifiant Airtable', 'Logement'] }),
     crm.rows(crmTables.logements, { fields: ['Id', 'Client principal'] }),
     crm.rows(crmTables.intervenants, { fields: ['Id', 'Prénom', 'Nom', 'Adresse mail'] }),
-    source.rows(dossiersTable.sourceTableId, { fields: ['Id', 'uuid_source', 'beneficiaires_id'] }),
+    source.rows(dossiersTable.sourceTableId, { fields: ['Id', 'uuid_source', 'beneficiaires_id', 'beneficiaire'] }),
+    logementsTable ? source.rows(logementsTable.sourceTableId, { fields: ['Id', 'beneficiaires_id', 'beneficiaire'] }) : [],
   ]);
-  const linker = crmLinker({ crmDossiers, crmLogements, crmIntervenants, ergoDossiers });
+  const linker = crmLinker({ crmDossiers, crmLogements, crmIntervenants, ergoDossiers, ergoLogements });
   if (!apply) {
     const result = [];
     for (const table of plan.tables) {

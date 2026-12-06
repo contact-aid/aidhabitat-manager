@@ -47,47 +47,113 @@ export async function applySchema({ plan, source, target, log = () => {} }) {
     table.columnsToCreate = [];
   }
   const targetIdBySource = new Map(plan.tables.map((table) => [table.sourceTableId, table.targetTableId]));
-  // 2. Relations entre tables copiées (le côté « appartient à » naît avec son pendant).
+  // 2. Relations entre tables copiées (le côté « appartient à » naît avec son pendant ;
+  //    une relation « plusieurs à plusieurs » n'est créée que d'un côté).
+  const manyToMany = new Set();
   for (const table of plan.tables) {
     const existing = new Set((await target.table(table.targetTableId)).columns.map((column) => column.title));
     for (const relation of table.relations) {
       if (existing.has(relation.title) || !['hm', 'mm'].includes(relation.type)) continue;
       const childId = targetIdBySource.get(relation.relatedSourceTableId);
       if (!childId) { log(`relation ignorée (table liée absente) ${table.sourceTitle}.${relation.title}`); continue; }
+      if (relation.type === 'mm') {
+        const pair = [table.sourceTableId, relation.relatedSourceTableId].sort().join('|');
+        if (manyToMany.has(pair)) continue;
+        manyToMany.add(pair);
+      }
       await target.createColumn(table.targetTableId, {
         title: relation.title, uidt: 'LinkToAnotherRecord', parentId: table.targetTableId, childId, type: relation.type,
       });
       log(`relation ${table.targetTitle}.${relation.title}`);
     }
   }
-  // 3. Lookups, formules, cumuls : mêmes titres, donc mêmes références.
+  // 3. Le côté « appartient à » des relations et les clés étrangères (ex. `beneficiaires_id`)
+  //    naissent avec des noms choisis par NocoDB : on leur redonne le nom de la source,
+  //    car l'API ergo les lit par leur nom.
+  await alignGeneratedColumns({ plan, source, target, targetIdBySource, log });
+  // 4. Lookups, formules, cumuls. Les identifiants de champs de leurs options sont traduits
+  //    de la source vers la copie par le titre de la colonne.
+  const sourceMetas = new Map();
+  const targetMetas = new Map();
   for (const table of plan.tables) {
-    const sourceTable = await source.table(table.sourceTableId);
-    const targetTable = await target.table(table.targetTableId);
-    const targetCol = (tableMeta, title) => tableMeta.columns.find((column) => column.title === title);
+    sourceMetas.set(table.sourceTableId, await source.table(table.sourceTableId));
+    targetMetas.set(table.targetTableId, await target.table(table.targetTableId));
+  }
+  const translate = new Map();
+  for (const table of plan.tables) {
+    const targetMeta = targetMetas.get(table.targetTableId);
+    for (const column of sourceMetas.get(table.sourceTableId).columns) {
+      const twin = targetMeta.columns.find((col) => col.title === column.title);
+      if (twin) translate.set(column.id, twin.id);
+    }
+    translate.set(table.sourceTableId, table.targetTableId);
+  }
+  for (const table of plan.tables) {
+    const sourceMeta = sourceMetas.get(table.sourceTableId);
+    const targetMeta = targetMetas.get(table.targetTableId);
     for (const derived of table.derived) {
-      if (targetCol(targetTable, derived.title)) continue;
-      const column = targetCol(sourceTable, derived.title);
-      const options = column?.colOptions || {};
+      if (targetMeta.columns.some((column) => column.title === derived.title)) continue;
+      const column = sourceMeta.columns.find((col) => col.title === derived.title);
       if (derived.uidt === 'Formula') {
-        await target.createColumn(table.targetTableId, { title: derived.title, uidt: 'Formula', formula_raw: options.formula_raw });
-      } else {
-        const relationSource = sourceTable.columns.find((col) => col.id === options.fk_relation_column_id);
-        const relationTarget = relationSource && targetCol(targetTable, relationSource.title);
-        const relatedSource = relationSource && await source.table(relationSource.colOptions.fk_related_model_id);
-        const pickedSource = relatedSource?.columns.find((col) => col.id === (options.fk_lookup_column_id || options.fk_rollup_column_id));
-        const relatedTargetId = relationSource && targetIdBySource.get(relationSource.colOptions.fk_related_model_id);
-        const pickedTarget = pickedSource && relatedTargetId && targetCol(await target.table(relatedTargetId), pickedSource.title);
-        if (!relationTarget || !pickedTarget) { log(`à recréer à la main : ${table.targetTitle}.${derived.title}`); continue; }
-        await target.createColumn(table.targetTableId, derived.uidt === 'Lookup'
-          ? { title: derived.title, uidt: 'Lookup', fk_relation_column_id: relationTarget.id, fk_lookup_column_id: pickedTarget.id }
-          : { title: derived.title, uidt: 'Rollup', fk_relation_column_id: relationTarget.id,
-            fk_rollup_column_id: pickedTarget.id, rollup_function: options.rollup_function });
+        await target.createColumn(table.targetTableId, { title: derived.title, uidt: 'Formula', formula_raw: column?.colOptions?.formula_raw });
+        log(`formule ${table.targetTitle}.${derived.title}`);
+        continue;
       }
+      const options = {};
+      let complete = true;
+      for (const [key, value] of Object.entries(column?.options || {})) {
+        if (typeof value === 'string' && /_id$/.test(key)) {
+          if (translate.has(value)) options[key] = translate.get(value);
+          else complete = false;
+        } else {
+          options[key] = value;
+        }
+      }
+      if (!complete || !Object.keys(options).length) {
+        log(`à recréer à la main : ${table.targetTitle}.${derived.title} (${derived.uidt})`);
+        continue;
+      }
+      await target.createColumn(table.targetTableId, { title: derived.title, uidt: derived.uidt, options });
       log(`colonne calculée ${table.targetTitle}.${derived.title}`);
     }
   }
   return plan;
+}
+
+/**
+ * Renomme les colonnes créées par NocoDB avec une relation (côté « appartient à », clé
+ * étrangère) quand une seule colonne du même genre, vers la même table, porte un autre nom.
+ */
+export async function alignGeneratedColumns({ plan, source, target, targetIdBySource, log = () => {} }) {
+  if (typeof target.renameColumn !== 'function') return;
+  for (const table of plan.tables) {
+    const sourceMeta = await source.table(table.sourceTableId);
+    const targetMeta = await target.table(table.targetTableId);
+    const sourceTitles = new Set(sourceMeta.columns.map((column) => column.title));
+    const targetTitles = new Set(targetMeta.columns.map((column) => column.title));
+    const kind = (column) => (['Links', 'LinkToAnotherRecord'].includes(column.uidt) ? 'link' : column.uidt);
+    for (const wanted of sourceMeta.columns) {
+      if (targetTitles.has(wanted.title)) continue;
+      if (!['Links', 'LinkToAnotherRecord', 'ForeignKey'].includes(wanted.uidt)) continue;
+      const relatedTarget = targetIdBySource.get(wanted.colOptions?.fk_related_model_id);
+      const candidates = targetMeta.columns.filter((column) => kind(column) === kind(wanted)
+        && !sourceTitles.has(column.title)
+        && (kind(wanted) !== 'link' || (column.colOptions?.fk_related_model_id === relatedTarget
+          && column.colOptions?.type === wanted.colOptions?.type)));
+      if (candidates.length !== 1) {
+        log(`nom à vérifier : ${table.targetTitle}.${wanted.title} (${candidates.length} candidats)`);
+        continue;
+      }
+      try {
+        await target.renameColumn(table.targetTableId, candidates[0].id, wanted.title);
+        targetTitles.add(wanted.title);
+        candidates[0].title = wanted.title;
+        log(`renommée ${table.targetTitle}.${wanted.title}`);
+      } catch (error) {
+        log(`renommage refusé ${table.targetTitle}.${wanted.title} : ${error.message}`);
+      }
+    }
+  }
 }
 
 /** Copie les lignes nouvelles ou modifiées, retire celles supprimées dans la source. */
@@ -97,6 +163,9 @@ export async function syncTable({ table, source, target, crmLinksFor = () => ({}
     source.rows(table.sourceTableId, { fields: light }),
     target.rows(table.targetTableId, { fields: ['Id', SOURCE_UPDATED_AT] }),
   ]);
+  if (sourceLight.length && sourceLight.every((row) => !row.UpdatedAt && !row.CreatedAt)) {
+    throw new Error(`${table.sourceTitle} : dates de modification illisibles, la copie ne saurait pas quoi mettre à jour.`);
+  }
   const diff = diffRows(sourceLight, targetLight);
   const changedIds = new Set([...diff.toInsert, ...diff.toUpdate]);
   const wanted = full ? sourceLight.map((row) => Number(row.Id)) : [...changedIds];
@@ -148,7 +217,14 @@ export async function syncLinks({ table, rowIds, source, target, log = () => {} 
  * Calcule les colonnes crm_* de chaque ligne à partir des dossiers et intervenants du CRM
  * (lus, jamais modifiés). Rend aussi la liste des dossiers non reliés pour le rapport.
  */
-export function crmLinker({ crmDossiers, crmLogements, crmIntervenants, ergoDossiers }) {
+const ownerId = (row) => {
+  const direct = Number(row?.beneficiaires_id);
+  if (direct) return direct;
+  const link = Array.isArray(row?.beneficiaire) ? row.beneficiaire[0] : row?.beneficiaire;
+  return Number(link?.Id ?? link?.id ?? link) || null;
+};
+
+export function crmLinker({ crmDossiers, crmLogements, crmIntervenants, ergoDossiers, ergoLogements = [] }) {
   const index = indexCrmDossiers(crmDossiers, crmLogements);
   const byBeneficiary = new Map();
   const unmatched = [];
@@ -157,12 +233,13 @@ export function crmLinker({ crmDossiers, crmLogements, crmIntervenants, ergoDoss
     const match = matchCrmDossier(dossier.uuid_source, index);
     if (match.entry) {
       dossierLinks.set(Number(dossier.Id), match.entry);
-      const beneficiaryId = Number(dossier.beneficiaires_id);
+      const beneficiaryId = ownerId(dossier);
       if (beneficiaryId && !byBeneficiary.has(beneficiaryId)) byBeneficiary.set(beneficiaryId, match.entry);
     } else {
       unmatched.push({ ergoDossierId: Number(dossier.Id), uuidSource: String(dossier.uuid_source ?? ''), raison: match.status });
     }
   }
+  const logementOwner = new Map(ergoLogements.map((row) => [Number(row.Id), ownerId(row)]));
   const linksFor = (tableKey) => (row) => {
     const empty = Object.fromEntries((CRM_LINK_COLUMNS[tableKey] || []).map((title) => [title, null]));
     if (tableKey === 'dossiers') {
@@ -172,7 +249,8 @@ export function crmLinker({ crmDossiers, crmLogements, crmIntervenants, ergoDoss
     }
     if (tableKey === 'beneficiaires') return { ...empty, crm_client_id: byBeneficiary.get(Number(row.Id))?.clientId ?? null };
     if (tableKey === 'logements') {
-      return { ...empty, crm_logement_id: byBeneficiary.get(Number(row.beneficiaires_id))?.logementId ?? null };
+      const owner = logementOwner.get(Number(row.Id)) ?? ownerId(row);
+      return { ...empty, crm_logement_id: byBeneficiary.get(owner)?.logementId ?? null };
     }
     if (tableKey === 'ergotherapeutes') return { ...empty, crm_intervenant_id: matchIntervenant(row, crmIntervenants) };
     return {};
@@ -201,7 +279,8 @@ export async function compareBases({ plan, source, target }) {
     const [sourceMeta, targetMeta] = await Promise.all([source.table(table.sourceTableId), target.table(table.targetTableId)]);
     const present = new Set(targetMeta.columns.map((column) => column.title));
     for (const column of sourceMeta.columns) {
-      if (!column.system && !present.has(column.title) && !String(column.title).startsWith('_nc_m2m')) {
+      const expected = !column.system || column.uidt === 'ForeignKey';
+      if (expected && !present.has(column.title) && !String(column.title).startsWith('_nc_m2m')) {
         missingColumns.push(`${table.sourceTitle}.${column.title} (${column.uidt})`);
       }
     }
