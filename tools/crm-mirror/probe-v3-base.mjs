@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // Essai des routes que l'API ergo utiliserait sur une base NocoDB « version 3 ».
-// À lancer UNIQUEMENT sur une base d'essai : crée une ligne de test dans une table
-// « Ergo - … », la lit, la modifie (dont mise à jour conditionnelle), puis l'efface.
+// Crée une table jetable « Ergo - zz essai API » (uuid_source, app_sync_revision,
+// beneficiaires_id), y crée une ligne, la lit, la modifie (dont mise à jour conditionnelle),
+// l'efface, puis supprime la table. Aucune autre table n'est touchée.
 //
-//   PROBE_BASE_ID=<base d'essai> PROBE_TABLE_TITLE="Ergo - Dossiers" \
-//   NOCODB_URL=… NOCODB_TOKEN=… node tools/crm-mirror/probe-v3-base.mjs
+//   PROBE_BASE_ID=<base v3> NOCODB_URL=… NOCODB_TOKEN=… node tools/crm-mirror/probe-v3-base.mjs
 //
 // N'affiche que des codes, des noms de champs et des Id techniques.
 
@@ -16,13 +16,11 @@ import { createRest } from './nocodbRest.mjs';
 
 const env = process.env;
 const baseId = env.PROBE_BASE_ID;
-const title = env.PROBE_TABLE_TITLE || 'Ergo - Dossiers';
-const forbidden = new Set(['pskgbjythubfzv9', 'pav7rhwaxbb91me', env.PROBE_FORBIDDEN_BASE_ID].filter(Boolean));
-if (!baseId || forbidden.has(baseId)) {
-  console.error('PROBE_BASE_ID manquant ou interdit (jamais la base ergo ni la base CRM).');
+const title = 'Ergo - zz essai API';
+if (!baseId || baseId === 'pskgbjythubfzv9') {
+  console.error('PROBE_BASE_ID manquant ou interdit (jamais la base de l’app ergo).');
   process.exit(1);
 }
-if (!title.startsWith('Ergo - ')) { console.error('Table « Ergo - … » seulement.'); process.exit(1); }
 
 const raw = createRest({ url: env.NOCODB_URL, token: env.NOCODB_TOKEN, retries: 0 });
 const send = (method, path, body) => raw(method, path, body);
@@ -44,10 +42,15 @@ const step = async (name, fn) => {
   }
 };
 
-const tables = await api({ method: 'GET', path: `/api/v2/meta/bases/${baseId}/tables` });
-const table = (tables.list || []).find((t) => t.title === title);
-if (!table) { console.error(`Table introuvable : ${title}`); process.exit(1); }
-const T = table.id;
+const existing = (await api({ method: 'GET', path: `/api/v2/meta/bases/${baseId}/tables` })).list || [];
+if (existing.some((t) => t.title === title)) { console.error(`La table ${title} existe déjà : à supprimer d’abord.`); process.exit(1); }
+const createdTable = await send('POST', `/api/v3/meta/bases/${baseId}/tables`, { title, fields: [
+  { title: 'uuid_source', type: 'SingleLineText' },
+  { title: 'app_sync_revision', type: 'SingleLineText' },
+  { title: 'beneficiaires_id', type: 'Number' },
+] });
+const T = createdTable.id;
+if (!T) { console.error('Création de la table jetable impossible.'); process.exit(1); }
 
 const meta = await step('méta v2 traduite', async () => {
   const m = await api({ method: 'GET', path: `/api/v2/meta/tables/${T}` });
@@ -109,5 +112,11 @@ if (id) {
     return { restantes: r.list.length };
   });
 }
+
+await step('suppression de la table jetable', async () => {
+  await send('DELETE', `/api/v3/meta/bases/${baseId}/tables/${T}`);
+  const left = (await api({ method: 'GET', path: `/api/v2/meta/bases/${baseId}/tables` })).list || [];
+  return { encore_la: left.some((t) => t.id === T) };
+});
 
 console.log(JSON.stringify({ base: baseId, table: title, meta, etapes: results }, null, 2));
