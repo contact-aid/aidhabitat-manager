@@ -410,3 +410,14 @@ test('une colonne « utilisateur NocoDB » est copiée en texte (e-mail du compt
   assert.equal(row.User, 'a@b.fr');
   assert.equal(mirrorRow({ Id: 3, User: null }, plan.copiedColumns, {}, plan.textColumns).User, null);
 });
+
+test('un texte de plus de 100 000 caractères est laissé vide et signalé, la copie continue', async () => {
+  const source = memoryBase('src', [{ id: 'sW', title: 'wiki', columns: [], rows: [
+    { Id: 1, photo: 'x'.repeat(100001), nom: 'a', UpdatedAt: 'u' }, { Id: 2, photo: 'ok', nom: 'b', UpdatedAt: 'u' },
+  ] }]);
+  const target = memoryBase('crm', [{ id: 'tW', title: 'Ergo - wiki', columns: [], rows: [] }]);
+  const table = { sourceTableId: 'sW', targetTableId: 'tW', targetTitle: 'Ergo - wiki', tableKey: '', copiedColumns: ['photo', 'nom'] };
+  const result = await syncTable({ table, source, target, full: true });
+  assert.deepEqual(target.state.get('tW').rows.map((r) => [r.Id, r.photo, r.nom]), [[1, null, 'a'], [2, 'ok', 'b']]);
+  assert.deepEqual(result.tooLong, [{ id: 1, colonne: 'photo', longueur: 100001 }]);
+});

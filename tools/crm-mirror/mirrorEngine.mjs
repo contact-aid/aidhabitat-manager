@@ -176,6 +176,18 @@ export async function alignGeneratedColumns({ plan, source, target, targetIdBySo
 /** Au-delà de ce nombre de lignes bouche-trou, une table sans besoin d'Id identiques prend de nouveaux numéros. */
 export const MAX_FILLERS = 3000;
 
+/** Le CRM refuse un texte long de plus de 100 000 caractères : la valeur est laissée vide et signalée. */
+export const MAX_TEXT_LENGTH = 100000;
+function dropTooLong(row, tooLong) {
+  for (const [title, value] of Object.entries(row)) {
+    if (typeof value === 'string' && value.length > MAX_TEXT_LENGTH) {
+      tooLong.push({ id: row[SOURCE_ID] ?? row.Id, colonne: title, longueur: value.length });
+      row[title] = null;
+    }
+  }
+  return row;
+}
+
 /**
  * Faut-il garder les mêmes numéros (Id) pour cette table ?
  * Oui pour les tables dont l'app utilise les numéros ; pour les autres, seulement si la copie
@@ -208,6 +220,7 @@ export async function syncTable({ table, source, target, crmLinksFor = () => ({}
   const keepIds = keepIdsFor({ tableKey: table.tableKey, targetLight, toInsert: diff.toInsert });
   const wanted = (full ? sourceLight.map((row) => Number(row.Id)) : [...changedIds]).sort((x, y) => x - y);
   const fields = ['Id', 'CreatedAt', 'UpdatedAt', ...table.copiedColumns];
+  const tooLong = [];
   const inserter = keepIds
     ? idKeepingInserter({ target, tableId: table.targetTableId, title: table.targetTitle })
     : { add: (rows) => target.insert(table.targetTableId, rows.map(({ Id, ...row }) => row)) };
@@ -217,14 +230,18 @@ export async function syncTable({ table, source, target, crmLinksFor = () => ({}
     const rows = (await source.rows(table.sourceTableId, { fields, where: `(Id,in,${ids.join(',')})` }))
       .sort((x, y) => Number(x.Id) - Number(y.Id));
     const inserts = rows.filter((row) => toInsert.has(Number(row.Id)))
-      .map((row) => mirrorRow(row, table.copiedColumns, crmLinksFor(row), table.textColumns));
+      .map((row) => dropTooLong(mirrorRow(row, table.copiedColumns, crmLinksFor(row), table.textColumns), tooLong));
     const updates = rows.filter((row) => !toInsert.has(Number(row.Id)))
-      .map((row) => ({ ...mirrorRow(row, table.copiedColumns, crmLinksFor(row), table.textColumns), Id: diff.targetIdOf.get(Number(row.Id)) }));
+      .map((row) => dropTooLong({ ...mirrorRow(row, table.copiedColumns, crmLinksFor(row), table.textColumns),
+        Id: diff.targetIdOf.get(Number(row.Id)) }, tooLong));
     if (inserts.length) await inserter.add(inserts);
     if (updates.length) await target.update(table.targetTableId, updates);
   }
   log(`${table.targetTitle} : +${diff.toInsert.length} ~${diff.toUpdate.length} -${diff.toDelete.length}${keepIds ? '' : ' (nouveaux numéros)'}`);
-  return { ...diff, keepIds, linkIds: full ? wanted : [...changedIds] };
+  for (const item of tooLong) {
+    log(`texte trop long laissé vide : ${table.targetTitle} ligne source ${item.id}, ${item.colonne} (${item.longueur} caractères)`);
+  }
+  return { ...diff, keepIds, tooLong, linkIds: full ? wanted : [...changedIds] };
 }
 
 /** Correspondance numéro source → numéro de la copie, par table source (lue une fois, après la copie). */

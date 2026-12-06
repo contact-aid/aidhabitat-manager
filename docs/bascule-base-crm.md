@@ -28,6 +28,9 @@ Garanties :
   passent par lui. L'API v3 ignore l'`Id` envoyé et prend le suivant de son compteur, et refuse
   plus de 10 lignes par requête (l'outil découpe). Les colonnes « utilisateur NocoDB » (User) sont
   copiées en texte (e-mail du compte) : ces comptes n'existent pas dans l'espace du CRM.
+- Un texte de plus de 100 000 caractères (limite LongText du CRM) est laissé vide et signalé dans
+  le journal (« texte trop long laissé vide »). Cas connu : 2 photos base64 de Wiki_table. À régler
+  avant la bascule (photo réduite ou rangée ailleurs), sinon l'app perdrait ces 2 photos.
 - `Id` identiques obligatoires pour beneficiaires, dossiers, logements, ergotherapeutes (l'app
   s'en sert) ; gardés aussi pour une table quand cela coûte moins de 3 000 lignes bouche-trou.
   Méthode : création dans l'ordre croissant, trous comblés par des lignes « bouche-trou »
