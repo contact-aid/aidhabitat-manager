@@ -421,3 +421,12 @@ test('un texte de plus de 100 000 caractères est laissé vide et signalé, la c
   assert.deepEqual(target.state.get('tW').rows.map((r) => [r.Id, r.photo, r.nom]), [[1, null, 'a'], [2, 'ok', 'b']]);
   assert.deepEqual(result.tooLong, [{ id: 1, colonne: 'photo', longueur: 100001 }]);
 });
+
+test('une clé étrangère (…_id) devient une colonne numérique copiée telle quelle', () => {
+  const plan = planTable({ id: 's', title: 'dossiers', columns: [
+    { id: 'f', title: 'beneficiaires_id', uidt: 'ForeignKey', system: true },
+    { id: 'n', title: 'nom', uidt: 'SingleLineText' },
+  ] }, null, '');
+  assert.deepEqual(plan.columnsToCreate.find((c) => c.title === 'beneficiaires_id'), { title: 'beneficiaires_id', uidt: 'Number' });
+  assert.deepEqual(mirrorRow({ Id: 4, nom: 'x', beneficiaires_id: 9 }, plan.copiedColumns).beneficiaires_id, 9);
+});

@@ -413,8 +413,8 @@ export async function compareBases({ plan, source, target }) {
     const [sourceMeta, targetMeta] = await Promise.all([source.table(table.sourceTableId), target.table(table.targetTableId)]);
     const present = new Set(targetMeta.columns.map((column) => column.title));
     for (const column of sourceMeta.columns) {
-      // Les clés étrangères (…_id) sont remplacées dans la copie par des liens : pas attendues.
-      const expected = !column.system && column.uidt !== 'ForeignKey';
+      // Les clés étrangères (…_id) sont gardées dans la copie en colonne numérique du même nom.
+      const expected = !column.system || column.uidt === 'ForeignKey';
       if (expected && !present.has(column.title) && !String(column.title).startsWith('_nc_m2m')) {
         missingColumns.push(`${table.sourceTitle}.${column.title} (${column.uidt})`);
       }

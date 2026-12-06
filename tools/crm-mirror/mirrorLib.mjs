@@ -89,7 +89,11 @@ export function derivedColumns(columns) {
  */
 export function planTable(sourceTable, targetTable, tableKey = '') {
   const scalars = sourceTable.columns.filter(isScalarColumn);
+  // Clés étrangères (…_id) : dans une base au nouveau format, NocoDB les cache. L'app ergo les lit,
+  // les filtre et les écrit : la copie en garde une vraie colonne numérique du même nom.
+  const foreignKeys = sourceTable.columns.filter((column) => column.uidt === 'ForeignKey' && !column.pk);
   const extra = [
+    ...foreignKeys.map((column) => ({ title: column.title, uidt: 'Number' })),
     { title: SOURCE_UPDATED_AT, uidt: 'SingleLineText' },
     { title: SOURCE_CREATED_AT, uidt: 'SingleLineText' },
     { title: SOURCE_ID, uidt: 'Number' },
@@ -104,7 +108,7 @@ export function planTable(sourceTable, targetTable, tableKey = '') {
     targetTableId: targetTable?.id || '',
     tableKey,
     columnsToCreate: wanted.filter((column) => !existing.has(norm(column.title))),
-    copiedColumns: scalars.map((column) => column.title),
+    copiedColumns: [...scalars, ...foreignKeys].map((column) => column.title),
     textColumns: scalars.filter((column) => CREATE_AS_TEXT.has(column.uidt)).map((column) => column.title),
     relations: relationColumns(sourceTable.columns).map((column) => ({
       title: column.title,
