@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  FILLER_MARK, applySchema, buildPlan, compareBases, crmLinker, idKeepingInserter, syncLinks, syncTable, tableKeysById,
+  FILLER_MARK, applySchema, buildPlan, compareBases, crmLinker, idKeepingInserter, keepIdsFor, syncLinks, syncTable,
+  tableKeysById, targetIdMaps,
 } from './mirrorEngine.mjs';
 import {
-  SOURCE_UPDATED_AT, assertWritableTarget, crmDossierKey, diffRows, isScalarColumn, matchCrmDossier,
+  SOURCE_ID, SOURCE_UPDATED_AT, assertWritableTarget, crmDossierKey, diffRows, isScalarColumn, matchCrmDossier,
   indexCrmDossiers, matchIntervenant, mirrorRow, planTable,
 } from './mirrorLib.mjs';
 import { fromV3Field, mirrorBase, readOnlyBase, toV3Field } from './nocodbRest.mjs';
@@ -103,21 +104,31 @@ test('le plan nomme les tables « Ergo - » et ajoute les colonnes de rattacheme
   assert.equal(plan.targetTitle, 'Ergo - 📁 dossiers');
   const titles = plan.columnsToCreate.map((c) => c.title);
   assert.deepEqual(titles, ['uuid_source', 'beneficiaires_id', 'status', 'ergo_source_updated_at', 'ergo_source_created_at',
-    'crm_dossier_id', 'crm_logement_id', 'crm_client_id']);
+    'ergo_source_id', 'crm_dossier_id', 'crm_logement_id', 'crm_client_id']);
   assert.deepEqual(plan.columnsToCreate[2].options, { choices: [{ title: 'À visiter', color: '#fff' }] });
 });
 
 test('diffRows repère créations, modifications et suppressions', () => {
   const diff = diffRows(
     [{ Id: 1, UpdatedAt: 'a' }, { Id: 2, UpdatedAt: 'b2' }, { Id: 3, UpdatedAt: 'c' }],
-    [{ Id: 2, [SOURCE_UPDATED_AT]: 'b' }, { Id: 3, [SOURCE_UPDATED_AT]: 'c' }, { Id: 8, [SOURCE_UPDATED_AT]: 'z' }],
+    [{ Id: 2, [SOURCE_UPDATED_AT]: 'b', [SOURCE_ID]: 2 }, { Id: 3, [SOURCE_UPDATED_AT]: 'c', [SOURCE_ID]: 3 },
+      { Id: 8, [SOURCE_UPDATED_AT]: 'z', [SOURCE_ID]: 8 }],
   );
-  assert.deepEqual(diff, { toInsert: [1], toUpdate: [2], toDelete: [8] });
+  assert.deepEqual(diff, { toInsert: [1], toUpdate: [2], toDelete: [8], targetIdOf: new Map([[2, 2], [3, 3]]) });
+});
+
+test('diffRows suit ergo_source_id quand les numéros diffèrent, et met à jour une ligne sans ce numéro', () => {
+  const diff = diffRows(
+    [{ Id: 40, UpdatedAt: 'a' }, { Id: 41, UpdatedAt: 'b' }, { Id: 1, UpdatedAt: 'c' }],
+    [{ Id: 1, [SOURCE_UPDATED_AT]: 'c' }, { Id: 2, [SOURCE_UPDATED_AT]: 'a', [SOURCE_ID]: 40 },
+      { Id: 3, [SOURCE_UPDATED_AT]: 'a', [SOURCE_ID]: 40 }],
+  );
+  assert.deepEqual(diff, { toInsert: [41], toUpdate: [1], toDelete: [3], targetIdOf: new Map([[1, 1], [40, 2]]) });
 });
 
 test('mirrorRow garde l’Id de la source', () => {
   assert.deepEqual(mirrorRow({ Id: '5', UpdatedAt: 'u', CreatedAt: 'c', nom: 'X', autre: 1 }, ['nom']),
-    { Id: 5, nom: 'X', ergo_source_updated_at: 'u', ergo_source_created_at: 'c' });
+    { Id: 5, nom: 'X', ergo_source_updated_at: 'u', ergo_source_created_at: 'c', ergo_source_id: 5 });
 });
 
 test('rattachement des dossiers au CRM par identifiant Airtable ou crm:<id>', () => {
@@ -196,10 +207,12 @@ test('de bout en bout : schéma, copie, liens, rattachement CRM et rapport', asy
   });
   assert.deepEqual(linker.unmatched, [{ ergoDossierId: 13, uuidSource: 'local-1', raison: 'sans-identifiant' }]);
 
+  const touched = new Map();
   for (const table of plan.tables) {
-    const result = await syncTable({ table, source, target, crmLinksFor: linker.linksFor(table.tableKey) });
-    await syncLinks({ table, rowIds: result.linkIds, source, target });
+    touched.set(table, (await syncTable({ table, source, target, crmLinksFor: linker.linksFor(table.tableKey) })).linkIds);
   }
+  const idMap = targetIdMaps({ plan, target });
+  for (const table of plan.tables) await syncLinks({ table, rowIds: touched.get(table), source, target, idMap });
   const dossiersTarget = plan.tables.find((t) => t.tableKey === 'dossiers');
   const mirrored = target.state.get(dossiersTarget.targetTableId).rows;
   assert.deepEqual(mirrored.map((r) => [r.Id, r.crm_dossier_id, r.crm_client_id]), [[11, 70, null], [12, 77, 900], [13, null, null]]);
@@ -343,4 +356,48 @@ test('la copie remplace la ligne égarée et recrée les lignes à leur numéro'
   const table = { sourceTableId: 'sB', targetTableId: 'tB', targetTitle: 'Ergo - beneficiaires', copiedColumns: ['nom'] };
   await syncTable({ table, source, target, full: true });
   assert.deepEqual(target.state.get('tB').rows.map((r) => [r.Id, r.nom]).sort((a, b) => a[0] - b[0]), [[1, 'un'], [54, 'cinquante-quatre']]);
+});
+
+test('une table très creuse prend de nouveaux numéros, ses liens suivent', async () => {
+  assert.equal(keepIdsFor({ tableKey: 'mobile_document_chunks', targetLight: [], toInsert: [5, 90000] }), false);
+  assert.equal(keepIdsFor({ tableKey: 'beneficiaires', targetLight: [], toInsert: [5, 90000] }), true);
+  assert.equal(keepIdsFor({ tableKey: '', targetLight: [], toInsert: [3, 8] }), true);
+  const source = memoryBase('src', [
+    { id: 'sD', title: 'docs', columns: [], rows: [{ Id: 500, nom: 'd', UpdatedAt: 'u' }] },
+    { id: 'sC', title: 'chunks', columns: [], rows: [{ Id: 70000, txt: 'a', UpdatedAt: 'u' }, { Id: 90000, txt: 'b', UpdatedAt: 'u' }] },
+  ]);
+  source.linkStore.set('sD:lien:500', [70000, 90000]);
+  source.state.get('sD').columns.push({ id: 'lien', title: 'chunks' });
+  const target = memoryBase('crm', [
+    { id: 'tD', title: 'Ergo - docs', columns: [{ id: 'tl', title: 'chunks' }], rows: [] },
+    { id: 'tC', title: 'Ergo - chunks', columns: [], rows: [] },
+  ]);
+  const plan = { tables: [
+    { sourceTableId: 'sD', targetTableId: 'tD', targetTitle: 'Ergo - docs', tableKey: '', copiedColumns: ['nom'],
+      relations: [{ title: 'chunks', type: 'hm', relatedSourceTableId: 'sC' }] },
+    { sourceTableId: 'sC', targetTableId: 'tC', targetTitle: 'Ergo - chunks', tableKey: '', copiedColumns: ['txt'], relations: [] },
+  ] };
+  for (const table of plan.tables) await syncTable({ table, source, target, full: true });
+  assert.deepEqual(target.state.get('tC').rows.map((r) => [r.Id, r[SOURCE_ID], r.txt]), [[1, 70000, 'a'], [2, 90000, 'b']]);
+  assert.deepEqual(target.state.get('tD').rows.map((r) => r.Id), [500]);
+  await syncLinks({ table: plan.tables[0], rowIds: [500], source, target, idMap: targetIdMaps({ plan, target }) });
+  assert.deepEqual(target.linkStore.get('tD:tl:500'), [1, 2]);
+  // Deuxième passage : rien à refaire.
+  const again = await syncTable({ table: plan.tables[1], source, target });
+  assert.deepEqual([again.toInsert, again.toUpdate, again.toDelete], [[], [], []]);
+});
+
+test('les écritures partent par lots de 10 lignes au plus', async () => {
+  const sizes = [];
+  const request = async (method, url, body) => {
+    if (method === 'GET') return { list: [{ id: 'tE', title: 'Ergo - X' }] };
+    sizes.push(body.length);
+    return { records: body.map((_, i) => ({ id: i + 1, fields: {} })) };
+  };
+  const base = mirrorBase(request, 'b');
+  await base.tables();
+  const created = await base.insert('tE', Array.from({ length: 23 }, () => ({ a: 1 })));
+  await base.remove('tE', Array.from({ length: 12 }, (_, i) => i + 1));
+  assert.equal(created.length, 23);
+  assert.deepEqual(sizes, [10, 10, 3, 10, 2]);
 });

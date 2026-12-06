@@ -7,6 +7,13 @@ export const PROD_ERGO_BASE_ID = 'pskgbjythubfzv9';
 // Colonnes ajoutées à chaque table copiée.
 export const SOURCE_UPDATED_AT = 'ergo_source_updated_at';
 export const SOURCE_CREATED_AT = 'ergo_source_created_at';
+/** Numéro (Id) de la ligne dans la base app ergo : égal à l'Id de la copie quand il a pu être gardé. */
+export const SOURCE_ID = 'ergo_source_id';
+/** Tables dont l'app se sert des numéros de ligne : leurs Id doivent être gardés à l'identique. */
+export const KEEP_ID_TABLES = new Set(['beneficiaires', 'dossiers', 'logements', 'ergotherapeutes']);
+
+/** Numéro source d'une ligne de la copie (les lignes sans ergo_source_id datent d'avant cette colonne). */
+export const sourceKeyOf = (row) => Number(row?.[SOURCE_ID]) || Number(row?.Id);
 
 // Colonnes de rattachement au CRM : de simples nombres, pour ne créer
 // aucune colonne dans les tables du CRM pendant l'essai.
@@ -76,6 +83,7 @@ export function planTable(sourceTable, targetTable, tableKey = '') {
   const extra = [
     { title: SOURCE_UPDATED_AT, uidt: 'SingleLineText' },
     { title: SOURCE_CREATED_AT, uidt: 'SingleLineText' },
+    { title: SOURCE_ID, uidt: 'Number' },
     ...(CRM_LINK_COLUMNS[tableKey] || []).map((title) => ({ title, uidt: 'Number' })),
   ];
   const existing = new Set((targetTable?.columns || []).map((column) => norm(column.title)));
@@ -99,18 +107,24 @@ export function planTable(sourceTable, targetTable, tableKey = '') {
 
 /** Lignes à créer, modifier ou retirer dans la copie, à partir des listes légères (Id + dates). */
 export function diffRows(sourceRows, targetRows) {
-  const target = new Map(targetRows.map((row) => [Number(row.Id), row]));
   const source = new Map(sourceRows.map((row) => [Number(row.Id), row]));
+  const targetIdOf = new Map();
+  const mirrored = new Map();
+  const toDelete = [];
+  for (const row of targetRows) {
+    const key = sourceKeyOf(row);
+    if (source.has(key) && !mirrored.has(key)) { mirrored.set(key, row); targetIdOf.set(key, Number(row.Id)); } else toDelete.push(Number(row.Id));
+  }
   const toInsert = [];
   const toUpdate = [];
   for (const [id, row] of source) {
-    const mirrored = target.get(id);
+    const copy = mirrored.get(id);
     const stamp = String(row.UpdatedAt ?? row.CreatedAt ?? '');
-    if (!mirrored) toInsert.push(id);
-    else if (String(mirrored[SOURCE_UPDATED_AT] ?? '') !== stamp) toUpdate.push(id);
+    if (!copy) toInsert.push(id);
+    else if (String(copy[SOURCE_UPDATED_AT] ?? '') !== stamp || sourceKeyOf(copy) !== Number(copy[SOURCE_ID])) toUpdate.push(id);
   }
-  const toDelete = [...target.keys()].filter((id) => !source.has(id));
-  return { toInsert, toUpdate, toDelete };
+  // toInsert / toUpdate : numéros source ; toDelete : numéros de la copie.
+  return { toInsert, toUpdate, toDelete, targetIdOf };
 }
 
 /** Ligne prête à écrire dans la copie : même Id, colonnes copiées, dates de la source. */
@@ -121,6 +135,7 @@ export function mirrorRow(sourceRow, copiedColumns, crmLinks = {}) {
   }
   row[SOURCE_UPDATED_AT] = String(sourceRow.UpdatedAt ?? sourceRow.CreatedAt ?? '');
   row[SOURCE_CREATED_AT] = String(sourceRow.CreatedAt ?? '');
+  row[SOURCE_ID] = Number(sourceRow.Id);
   return { ...row, ...crmLinks };
 }
 

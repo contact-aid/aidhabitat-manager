@@ -19,8 +19,10 @@ import process from 'node:process';
 import dotenv from 'dotenv';
 
 import { resolveNocodbTables } from '../../server/nocodbTables.mjs';
-import { applySchema, buildPlan, compareBases, crmLinker, syncLinks, syncTable, tableKeysById } from './mirrorEngine.mjs';
-import { SOURCE_UPDATED_AT, assertWritableTarget, diffRows } from './mirrorLib.mjs';
+import {
+  applySchema, buildPlan, compareBases, crmLinker, syncLinks, syncTable, tableKeysById, targetIdMaps,
+} from './mirrorEngine.mjs';
+import { SOURCE_ID, SOURCE_UPDATED_AT, assertWritableTarget, diffRows } from './mirrorLib.mjs';
 import { createRest, mirrorBase, readOnlyBase } from './nocodbRest.mjs';
 
 dotenv.config({ path: '.env.local', quiet: true });
@@ -114,6 +116,8 @@ if (command === 'plan') {
 } else if (command === 'sync') {
   const missing = plan.tables.filter((table) => !table.targetTableId).map((table) => table.targetTitle);
   if (missing.length) fail(`tables absentes de la base CRM, lancer « schema --apply » : ${missing.join(', ')}`);
+  const missingCols = plan.tables.filter((table) => table.columnsToCreate.length).map((table) => table.targetTitle);
+  if (missingCols.length) fail(`colonnes absentes de la copie, lancer « schema --apply » : ${missingCols.join(', ')}`);
   const dossiersTable = plan.tables.find((table) => table.tableKey === 'dossiers');
   const logementsTable = plan.tables.find((table) => table.tableKey === 'logements');
   const [crmDossiers, crmLogements, crmIntervenants, ergoDossiers, ergoLogements] = await Promise.all([
@@ -128,7 +132,7 @@ if (command === 'plan') {
     const result = [];
     for (const table of plan.tables) {
       const sourceLight = await source.rows(table.sourceTableId, { fields: ['Id', 'CreatedAt', 'UpdatedAt'] });
-      const targetLight = await target.rows(table.targetTableId, { fields: ['Id', SOURCE_UPDATED_AT] });
+      const targetLight = await target.rows(table.targetTableId, { fields: ['Id', SOURCE_UPDATED_AT, SOURCE_ID] });
       const diff = diffRows(sourceLight, targetLight);
       result.push({ table: table.targetTitle, aCreer: diff.toInsert.length, aModifier: diff.toUpdate.length, aRetirer: diff.toDelete.length });
     }
@@ -140,9 +144,10 @@ if (command === 'plan') {
     const result = await syncTable({ table, source, target, crmLinksFor: linker.linksFor(table.tableKey), full, log });
     touched.set(table.sourceTableId, result.linkIds);
   }
+  const idMap = targetIdMaps({ plan, target });
   let linkChanges = 0;
   for (const table of plan.tables) {
-    linkChanges += await syncLinks({ table, rowIds: touched.get(table.sourceTableId) || [], source, target, log });
+    linkChanges += await syncLinks({ table, rowIds: touched.get(table.sourceTableId) || [], source, target, idMap, log });
   }
   await output({ mode: 'appliqué', liensModifies: linkChanges, dossiersNonRelies: linker.unmatched });
 } else if (command === 'report') {

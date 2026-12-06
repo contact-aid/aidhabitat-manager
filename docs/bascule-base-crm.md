@@ -24,13 +24,17 @@ Garanties :
 - La base de l'app ergo n'est jamais modifiée : son client n'a aucune méthode d'écriture.
 - Dans la base CRM, seules les tables dont le nom commence par « Ergo - » peuvent être écrites.
   Les tables Dossiers, Logements et Intervenants du CRM sont seulement lues.
-- Les `Id` de la source sont conservés : l'identifiant d'un bénéficiaire dans l'iPad peut en
-  dépendre. L'API v3 ignore l'`Id` envoyé et prend le suivant de son compteur : la copie crée
-  donc les lignes dans l'ordre croissant et comble les trous par des lignes « bouche-trou »
-  (`ergo_source_updated_at = __reserve__`) effacées aussitôt. Chaque `Id` rendu est vérifié ; au
-  moindre écart la copie s'arrête. Si une ligne doit reprendre un numéro déjà dépassé par le
-  compteur, il faut vider et recréer la table « Ergo - … » concernée. Un bouche-trou resté après
-  un arrêt brutal est effacé à la copie suivante (absent de la source).
+- Chaque ligne copiée garde son numéro source dans `ergo_source_id` ; la comparaison et les liens
+  passent par lui. L'API v3 ignore l'`Id` envoyé et prend le suivant de son compteur, et refuse
+  plus de 10 lignes par requête (l'outil découpe).
+- `Id` identiques obligatoires pour beneficiaires, dossiers, logements, ergotherapeutes (l'app
+  s'en sert) ; gardés aussi pour une table quand cela coûte moins de 3 000 lignes bouche-trou.
+  Méthode : création dans l'ordre croissant, trous comblés par des lignes « bouche-trou »
+  (`ergo_source_updated_at = __reserve__`) effacées aussitôt, chaque `Id` rendu vérifié ; au
+  moindre écart la copie s'arrête (il faut alors vider et recréer la table « Ergo - … »).
+- Tables très creuses (mobile_document_chunks, mobile_note_pages) : nouveaux numéros. L'app les
+  retrouve par leurs clés (`document_uuid_source`, identité de page), pas par l'`Id`.
+- Les lignes en trop (absentes de la source) sont effacées avant les créations.
 - Les mots de passe des comptes ergo (`mot_de_passe`) ne sont copiés qu'avec
   `--avec-mots-de-passe`, réservé à la copie finale de la bascule.
 - Le rattachement au CRM se fait par de simples colonnes numériques (`crm_dossier_id`,

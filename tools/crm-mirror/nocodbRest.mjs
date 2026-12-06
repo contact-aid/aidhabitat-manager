@@ -118,6 +118,11 @@ export function readOnlyBase(request, baseId) {
   return Object.freeze(readMethods(request, baseId));
 }
 
+// L'API v3 de ce serveur refuse plus de 10 lignes par requête d'écriture.
+export const MAX_WRITE_BATCH = 10;
+const tens = (items) => Array.from({ length: Math.ceil(items.length / MAX_WRITE_BATCH) },
+  (_, i) => items.slice(i * MAX_WRITE_BATCH, (i + 1) * MAX_WRITE_BATCH));
+
 export function mirrorBase(request, baseId) {
   const enc = encodeURIComponent;
   const B = enc(baseId);
@@ -151,25 +156,30 @@ export function mirrorBase(request, baseId) {
     },
     async insert(tableId, rows) {
       guard(tableId);
-      const payload = await request('POST', `${data(tableId)}/records`, rows.map((row) => ({ fields: row })));
-      return (payload?.records || payload?.list || []).map(flat);
+      const created = [];
+      for (const part of tens(rows)) {
+        const payload = await request('POST', `${data(tableId)}/records`, part.map((row) => ({ fields: row })));
+        created.push(...(payload?.records || payload?.list || []).map(flat));
+      }
+      return created;
     },
     async update(tableId, rows) {
       guard(tableId);
-      return request('PATCH', `${data(tableId)}/records`,
-        rows.map(({ Id, ...fields }) => ({ id: Id, fields })));
+      for (const part of tens(rows)) {
+        await request('PATCH', `${data(tableId)}/records`, part.map(({ Id, ...fields }) => ({ id: Id, fields })));
+      }
     },
     async remove(tableId, ids) {
       guard(tableId);
-      return request('DELETE', `${data(tableId)}/records`, ids.map((id) => ({ id })));
+      for (const part of tens(ids)) await request('DELETE', `${data(tableId)}/records`, part.map((id) => ({ id })));
     },
     async link(tableId, linkColumnId, rowId, ids) {
       guard(tableId);
-      if (ids.length) await request('POST', `${data(tableId)}/links/${enc(linkColumnId)}/${enc(rowId)}`, ids.map((id) => ({ id })));
+      for (const part of tens(ids)) await request('POST', `${data(tableId)}/links/${enc(linkColumnId)}/${enc(rowId)}`, part.map((id) => ({ id })));
     },
     async unlink(tableId, linkColumnId, rowId, ids) {
       guard(tableId);
-      if (ids.length) await request('DELETE', `${data(tableId)}/links/${enc(linkColumnId)}/${enc(rowId)}`, ids.map((id) => ({ id })));
+      for (const part of tens(ids)) await request('DELETE', `${data(tableId)}/links/${enc(linkColumnId)}/${enc(rowId)}`, part.map((id) => ({ id })));
     },
   };
 }

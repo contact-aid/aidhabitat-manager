@@ -2,7 +2,7 @@
 // `source` est en lecture seule ; `target` n'écrit que dans les tables « Ergo - … ».
 
 import {
-  CREATE_AS_TEXT, CRM_LINK_COLUMNS, SOURCE_UPDATED_AT, diffRows, indexCrmDossiers, isMirrorTitle,
+  CREATE_AS_TEXT, CRM_LINK_COLUMNS, KEEP_ID_TABLES, SOURCE_ID, SOURCE_UPDATED_AT, diffRows, sourceKeyOf, indexCrmDossiers, isMirrorTitle,
   matchCrmDossier, matchIntervenant, mirrorRow, mirrorTitle, planTable,
 } from './mirrorLib.mjs';
 
@@ -173,36 +173,71 @@ export async function alignGeneratedColumns({ plan, source, target, targetIdBySo
 }
 
 /** Copie les lignes nouvelles ou modifiées, retire celles supprimées dans la source. */
+/** Au-delà de ce nombre de lignes bouche-trou, une table sans besoin d'Id identiques prend de nouveaux numéros. */
+export const MAX_FILLERS = 3000;
+
+/**
+ * Faut-il garder les mêmes numéros (Id) pour cette table ?
+ * Oui pour les tables dont l'app utilise les numéros ; pour les autres, seulement si la copie
+ * les a déjà gardés et que cela coûte peu de lignes bouche-trou.
+ */
+export function keepIdsFor({ tableKey, targetLight, toInsert, maxFillers = MAX_FILLERS }) {
+  if (KEEP_ID_TABLES.has(tableKey)) return true;
+  if (targetLight.some((row) => sourceKeyOf(row) !== Number(row.Id))) return false;
+  if (!toInsert.length) return true;
+  const floor = Math.max(0, ...targetLight.map((row) => Number(row.Id)));
+  const sorted = [...toInsert].sort((x, y) => x - y);
+  if (sorted[0] <= floor) return false;
+  return sorted[sorted.length - 1] - floor - sorted.length <= maxFillers;
+}
+
 export async function syncTable({ table, source, target, crmLinksFor = () => ({}), full = false, log = () => {} }) {
   const light = ['Id', 'CreatedAt', 'UpdatedAt'];
   const [sourceLight, targetLight] = await Promise.all([
     source.rows(table.sourceTableId, { fields: light }),
-    target.rows(table.targetTableId, { fields: ['Id', SOURCE_UPDATED_AT] }),
+    target.rows(table.targetTableId, { fields: ['Id', SOURCE_UPDATED_AT, SOURCE_ID] }),
   ]);
   if (sourceLight.length && sourceLight.every((row) => !row.UpdatedAt && !row.CreatedAt)) {
     throw new Error(`${table.sourceTitle} : dates de modification illisibles, la copie ne saurait pas quoi mettre à jour.`);
   }
   const diff = diffRows(sourceLight, targetLight);
+  // Les lignes en trop partent d'abord : une ligne égarée ne bloque pas un numéro.
+  if (diff.toDelete.length) await target.remove(table.targetTableId, diff.toDelete);
   const changedIds = new Set([...diff.toInsert, ...diff.toUpdate]);
   const toInsert = new Set(diff.toInsert);
-  const wanted = (full ? sourceLight.map((row) => Number(row.Id)) : [...changedIds]).sort((a, b) => a - b);
+  const keepIds = keepIdsFor({ tableKey: table.tableKey, targetLight, toInsert: diff.toInsert });
+  const wanted = (full ? sourceLight.map((row) => Number(row.Id)) : [...changedIds]).sort((x, y) => x - y);
   const fields = ['Id', 'CreatedAt', 'UpdatedAt', ...table.copiedColumns];
-  const inserter = idKeepingInserter({ target, tableId: table.targetTableId, title: table.targetTitle });
+  const inserter = keepIds
+    ? idKeepingInserter({ target, tableId: table.targetTableId, title: table.targetTitle })
+    : { add: (rows) => target.insert(table.targetTableId, rows.map(({ Id, ...row }) => row)) };
   // Un premier lot d'une seule ligne : une erreur y désigne une ligne précise.
   const batches = wanted.length ? [wanted.slice(0, 1), ...chunk(wanted.slice(1), 100)] : [];
   for (const ids of batches) {
     const rows = (await source.rows(table.sourceTableId, { fields, where: `(Id,in,${ids.join(',')})` }))
-      .sort((a, b) => Number(a.Id) - Number(b.Id));
+      .sort((x, y) => Number(x.Id) - Number(y.Id));
     const inserts = rows.filter((row) => toInsert.has(Number(row.Id)))
       .map((row) => mirrorRow(row, table.copiedColumns, crmLinksFor(row)));
     const updates = rows.filter((row) => !toInsert.has(Number(row.Id)))
-      .map((row) => mirrorRow(row, table.copiedColumns, crmLinksFor(row)));
+      .map((row) => ({ ...mirrorRow(row, table.copiedColumns, crmLinksFor(row)), Id: diff.targetIdOf.get(Number(row.Id)) }));
     if (inserts.length) await inserter.add(inserts);
     if (updates.length) await target.update(table.targetTableId, updates);
   }
-  for (const ids of chunk(diff.toDelete, 100)) await target.remove(table.targetTableId, ids);
-  log(`${table.targetTitle} : +${diff.toInsert.length} ~${diff.toUpdate.length} -${diff.toDelete.length}`);
-  return { ...diff, linkIds: full ? wanted : [...changedIds] };
+  log(`${table.targetTitle} : +${diff.toInsert.length} ~${diff.toUpdate.length} -${diff.toDelete.length}${keepIds ? '' : ' (nouveaux numéros)'}`);
+  return { ...diff, keepIds, linkIds: full ? wanted : [...changedIds] };
+}
+
+/** Correspondance numéro source → numéro de la copie, par table source (lue une fois, après la copie). */
+export function targetIdMaps({ plan, target }) {
+  const cache = new Map();
+  return async (sourceTableId) => {
+    if (!cache.has(sourceTableId)) {
+      const table = plan.tables.find((t) => t.sourceTableId === sourceTableId);
+      const rows = table?.targetTableId ? await target.rows(table.targetTableId, { fields: ['Id', SOURCE_ID] }) : [];
+      cache.set(sourceTableId, new Map(rows.map((row) => [sourceKeyOf(row), Number(row.Id)])));
+    }
+    return cache.get(sourceTableId);
+  };
 }
 
 /** Ligne « bouche-trou » : sert seulement à faire avancer la numérotation, effacée aussitôt. */
@@ -214,7 +249,7 @@ export const FILLER_MARK = '__reserve__';
  * et on comble les trous par des lignes « bouche-trou » effacées juste après.
  * Chaque numéro rendu est vérifié ; au moindre écart la copie s'arrête.
  */
-export function idKeepingInserter({ target, tableId, title, batchSize = 100 }) {
+export function idKeepingInserter({ target, tableId, title, batchSize = 10 }) {
   let next = null; // numéro que NocoDB donnera à la prochaine ligne créée
   let lastId = 0;
   const strip = ({ Id, ...fields }) => fields;
@@ -265,24 +300,30 @@ export function idKeepingInserter({ target, tableId, title, batchSize = 100 }) {
 }
 
 /** Recopie les liens entre lignes pour les lignes touchées (côté « a plusieurs » uniquement). */
-export async function syncLinks({ table, rowIds, source, target, log = () => {} }) {
+export async function syncLinks({ table, rowIds, source, target, idMap, log = () => {} }) {
   const relations = table.relations.filter((relation) => ['hm', 'mm'].includes(relation.type));
   if (!relations.length || !rowIds.length) return 0;
   const [sourceMeta, targetMeta] = await Promise.all([source.table(table.sourceTableId), target.table(table.targetTableId)]);
+  const own = await idMap(table.sourceTableId);
   let changes = 0;
   for (const relation of relations) {
     const sourceColumn = sourceMeta.columns.find((column) => column.title === relation.title);
     const targetColumn = targetMeta.columns.find((column) => column.title === relation.title);
     if (!sourceColumn || !targetColumn) { log(`lien absent de la copie : ${table.targetTitle}.${relation.title}`); continue; }
+    const related = await idMap(relation.relatedSourceTableId);
     for (const rowId of rowIds) {
-      const [want, have] = await Promise.all([
+      const targetRowId = own.get(Number(rowId));
+      if (!targetRowId) { log(`ligne absente de la copie : ${table.targetTitle} ${rowId}`); continue; }
+      const [wantSource, have] = await Promise.all([
         source.links(table.sourceTableId, sourceColumn.id, rowId),
-        target.links(table.targetTableId, targetColumn.id, rowId),
+        target.links(table.targetTableId, targetColumn.id, targetRowId),
       ]);
+      const want = wantSource.map((id) => related.get(Number(id))).filter(Boolean);
+      if (want.length < wantSource.length) log(`liens vers des lignes absentes de la copie : ${table.targetTitle}.${relation.title} ${rowId}`);
       const add = want.filter((id) => !have.includes(id));
       const drop = have.filter((id) => !want.includes(id));
-      await target.unlink(table.targetTableId, targetColumn.id, rowId, drop);
-      await target.link(table.targetTableId, targetColumn.id, rowId, add);
+      await target.unlink(table.targetTableId, targetColumn.id, targetRowId, drop);
+      await target.link(table.targetTableId, targetColumn.id, targetRowId, add);
       changes += add.length + drop.length;
     }
   }
@@ -340,7 +381,7 @@ export async function compareBases({ plan, source, target }) {
   for (const table of plan.tables) {
     const sourceRows = await source.rows(table.sourceTableId, { fields: ['Id', 'CreatedAt', 'UpdatedAt'] });
     const targetRows = table.targetTableId
-      ? await target.rows(table.targetTableId, { fields: ['Id', SOURCE_UPDATED_AT] }) : null;
+      ? await target.rows(table.targetTableId, { fields: ['Id', SOURCE_UPDATED_AT, SOURCE_ID] }) : null;
     const diff = targetRows ? diffRows(sourceRows, targetRows) : null;
     tables.push({
       title: table.sourceTitle,
