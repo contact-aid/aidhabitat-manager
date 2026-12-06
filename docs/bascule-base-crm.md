@@ -94,13 +94,38 @@ Le lookup `Dossiers.nom_complet` est à recréer à la main (constat du 6 décem
 2. Avec l'accord de Renan : `npm run crm-mirror:schema -- --apply`, puis
    `npm run crm-mirror:report`. La liste `missingColumns` doit être vide ou expliquée.
 3. Première copie : `npm run crm-mirror:sync -- --apply --full`, puis rapport.
-4. Copie horaire : `npm run crm-mirror:sync -- --apply`, rapport chaque jour, et
-   `--full` chaque nuit pour recopier tous les liens.
+4. Copie horaire : service Easypanel (voir « Copie automatique »).
 5. Essai : l'API de staging pointe sur la base CRM avec `NOCODB_BASE_ID`,
    `NOCODB_TABLE_IDS_JSON` (identifiants des tables « Ergo - … ») et les noms des tables
    mobiles (`NOCODB_MOBILE_DOCUMENTS_TABLE_NAME=Ergo - mobile_documents`, etc.).
    La staging ne doit jamais écrire dans les tables copiées tant que la copie horaire
    tourne : utiliser une copie séparée ou couper la copie pendant l'essai d'écriture.
+
+## Copie automatique (service Easypanel « aidhabitat-crm-mirror »)
+
+Choix de Renan (6 décembre 2026) : la copie horaire tourne sur le serveur Easypanel, dans un
+service à part. L'arrêter ne touche ni l'API ni NocoDB.
+
+- Image : `Dockerfile.crm-mirror` (lance `tools/crm-mirror/hourly.mjs`).
+- Toutes les heures : `sync --apply` (lignes modifiées), puis `report`. Chaque nuit à 3 h (Paris) :
+  `sync --apply --full`, qui recopie aussi tous les liens (environ une heure).
+- Un passage qui dure encore au passage suivant fait sauter celui-ci.
+- Rapports JSON dans `/data/crm-mirror` (volume), gardés 14 jours ; résumé dans les logs Easypanel.
+- Pause sans arrêter le service : `CRM_MIRROR_PAUSED=1`.
+- Jamais de mots de passe des ergos dans cette copie.
+
+Réglage du service (type App, sans domaine) :
+
+| Réglage | Valeur |
+| --- | --- |
+| Source | dépôt GitHub `contact-aid/aidhabitat-manager`, branche de la PR (puis `main` une fois fusionnée) |
+| Build | Dockerfile, chemin `Dockerfile.crm-mirror` |
+| Volume | `/data` |
+| `CRM_MIRROR_SOURCE_URL`, `CRM_MIRROR_TARGET_URL` | URL NocoDB |
+| `CRM_MIRROR_SOURCE_TOKEN`, `CRM_MIRROR_TARGET_TOKEN` | jeton NocoDB qui lit la base app ergo et écrit dans la base CRM |
+| `CRM_MIRROR_SOURCE_BASE_ID` | `pskgbjythubfzv9` |
+| `CRM_MIRROR_TARGET_BASE_ID`, `CRM_MIRROR_EXPECTED_TARGET_BASE_ID` | `pav7rhwaxbb91me` |
+| `CRM_MIRROR_ALLOW_APPLY` | `1` |
 
 ## Bascule (avec l'accord de Renan)
 
