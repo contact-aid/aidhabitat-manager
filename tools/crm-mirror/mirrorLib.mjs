@@ -43,7 +43,9 @@ export function isScalarColumn(column) {
 
 /** Définition de colonne à créer dans la table copiée : titre, type et options, sans identifiants. */
 // Types que l'API v3 refuse à la création : la valeur est copiée dans un texte.
-const CREATE_AS_TEXT = new Set(['UUID', 'SpecificDBType']);
+// Email, téléphone et lien aussi : la copie ne doit rien valider, une adresse mal saisie dans
+// l'app ne doit pas faire refuser tout un lot.
+export const CREATE_AS_TEXT = new Set(['UUID', 'SpecificDBType', 'Email', 'PhoneNumber', 'URL']);
 
 export function scalarColumnDefinition(column) {
   if (CREATE_AS_TEXT.has(column.uidt)) return { title: column.title, uidt: 'SingleLineText' };

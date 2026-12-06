@@ -32,6 +32,7 @@ function memoryBase(baseId, tables = []) {
       const colOptions = column.childId ? { type: column.type, fk_related_model_id: column.childId } : undefined;
       state.get(tableId).columns.push({ id: `c${nextId++}`, ...column, ...(colOptions ? { colOptions } : {}) });
     },
+    async retypeColumn(tableId, columnId, uidt) { state.get(tableId).columns.find((c) => c.id === columnId).uidt = uidt; },
     async renameColumn(tableId, columnId, title) { state.get(tableId).columns.find((c) => c.id === columnId).title = title; },
     async insert(tableId, rows) { state.get(tableId).rows.push(...rows.map((row) => ({ ...row }))); return rows.map(({ Id }) => ({ Id })); },
     async update(tableId, rows) {
@@ -282,4 +283,26 @@ test('les colonnes nommées par NocoDB reprennent le nom de la source', async ()
 test('une colonne UUID est créée comme texte, que l’API v3 accepte', () => {
   const plan = planTable({ id: 'e', title: 'Epci', columns: [col('uuid_source', 'UUID', { options: { default: 'x' } })] }, null, '');
   assert.deepEqual(plan.columnsToCreate[0], { title: 'uuid_source', uidt: 'SingleLineText' });
+});
+
+test('e-mail et téléphone sont copiés en texte, y compris dans une table déjà créée', async () => {
+  const tables = sourceTables();
+  tables[0].columns.push(col('mail', 'Email'), col('telephone', 'PhoneNumber'));
+  const source = memoryBase('src', tables);
+  const target = memoryBase('crm', [{ id: 'old', title: 'Ergo - Beneficiaires', rows: [],
+    columns: [{ id: 'k1', title: 'mail', uidt: 'Email' }, { id: 'k2', title: 'nom', uidt: 'SingleLineText' }] }]);
+  const plan = await buildPlan({ source, target, tableKeys: keys });
+  const benef = plan.tables.find((t) => t.sourceTitle === 'Beneficiaires');
+  assert.deepEqual(benef.columnsToCreate.find((c) => c.title === 'telephone'), { title: 'telephone', uidt: 'SingleLineText' });
+  await applySchema({ plan, source, target });
+  const columns = (await target.table('old')).columns;
+  assert.equal(columns.find((c) => c.title === 'mail').uidt, 'SingleLineText');
+});
+
+test('le message d’erreur de NocoDB est gardé, tronqué', async () => {
+  const { createRest } = await import('./nocodbRest.mjs');
+  const fetchImpl = async () => ({ ok: false, status: 422, text: async () => JSON.stringify({ message: `Invalid field ${'x'.repeat(400)}` }) });
+  const request = createRest({ url: 'https://n.example', token: 't', retries: 0, fetchImpl });
+  await assert.rejects(() => request('POST', '/api/v3/data/b/t/records', []), (error) =>
+    /^HTTP 422 POST \/api\/v3\/data\/b\/t\/records : Invalid field x+$/.test(error.message) && error.message.length < 400);
 });

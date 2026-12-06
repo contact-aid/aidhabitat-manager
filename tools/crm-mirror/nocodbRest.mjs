@@ -27,7 +27,10 @@ export function createRest({ url, token, retries = 4, delayMs = 0, fetchImpl = f
       let payload = null;
       try { payload = text ? JSON.parse(text) : null; } catch { payload = text; }
       if (response.ok) return payload;
-      lastError = new Error(`HTTP ${response.status} ${method} ${new URL(target).pathname}`);
+      // Le message de NocoDB dit quelle colonne pose problème ; il est tronqué pour ne pas
+      // recopier de longues valeurs dans les journaux.
+      const reason = typeof payload === 'object' && payload ? (payload.message || payload.msg || payload.error || '') : '';
+      lastError = new Error(`HTTP ${response.status} ${method} ${new URL(target).pathname}${reason ? ` : ${String(reason).slice(0, 300)}` : ''}`);
       lastError.status = response.status;
       if (!RETRYABLE.has(response.status) || attempt === retries) break;
       await sleep(Math.min(15_000, 750 * 2 ** attempt));
@@ -141,6 +144,10 @@ export function mirrorBase(request, baseId) {
     async renameColumn(tableId, columnId, title) {
       guard(tableId);
       return request('PATCH', `/api/v3/meta/bases/${B}/fields/${enc(columnId)}`, { title });
+    },
+    async retypeColumn(tableId, columnId, uidt) {
+      guard(tableId);
+      return request('PATCH', `/api/v3/meta/bases/${B}/fields/${enc(columnId)}`, { type: uidt });
     },
     async insert(tableId, rows) {
       guard(tableId);

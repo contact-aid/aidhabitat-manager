@@ -2,7 +2,7 @@
 // `source` est en lecture seule ; `target` n'écrit que dans les tables « Ergo - … ».
 
 import {
-  CRM_LINK_COLUMNS, SOURCE_UPDATED_AT, diffRows, indexCrmDossiers, isMirrorTitle,
+  CREATE_AS_TEXT, CRM_LINK_COLUMNS, SOURCE_UPDATED_AT, diffRows, indexCrmDossiers, isMirrorTitle,
   matchCrmDossier, matchIntervenant, mirrorRow, mirrorTitle, planTable,
 } from './mirrorLib.mjs';
 
@@ -47,6 +47,20 @@ export async function applySchema({ plan, source, target, log = () => {} }) {
       log(`colonne ${table.targetTitle}.${column.title}`);
     }
     table.columnsToCreate = [];
+  }
+  // 1 bis. Colonnes déjà créées avec un type qui valide les valeurs : passées en texte.
+  if (typeof target.retypeColumn === 'function') {
+    for (const table of plan.tables) {
+      const sourceMeta = await source.table(table.sourceTableId);
+      const targetMeta = await target.table(table.targetTableId);
+      for (const column of sourceMeta.columns.filter((col) => CREATE_AS_TEXT.has(col.uidt))) {
+        const twin = targetMeta.columns.find((col) => col.title === column.title);
+        if (twin && twin.uidt !== 'SingleLineText') {
+          await target.retypeColumn(table.targetTableId, twin.id, 'SingleLineText');
+          log(`colonne passée en texte ${table.targetTitle}.${column.title}`);
+        }
+      }
+    }
   }
   const targetIdBySource = new Map(plan.tables.map((table) => [table.sourceTableId, table.targetTableId]));
   // 2. Relations entre tables copiées (le côté « appartient à » naît avec son pendant ;
@@ -172,7 +186,9 @@ export async function syncTable({ table, source, target, crmLinksFor = () => ({}
   const changedIds = new Set([...diff.toInsert, ...diff.toUpdate]);
   const wanted = full ? sourceLight.map((row) => Number(row.Id)) : [...changedIds];
   const fields = ['Id', 'CreatedAt', 'UpdatedAt', ...table.copiedColumns];
-  for (const ids of chunk(wanted, 100)) {
+  // Un premier lot d'une seule ligne : une erreur y désigne une ligne précise.
+  const batches = wanted.length ? [wanted.slice(0, 1), ...chunk(wanted.slice(1), 100)] : [];
+  for (const ids of batches) {
     const rows = await source.rows(table.sourceTableId, { fields, where: `(Id,in,${ids.join(',')})` });
     const inserts = rows.filter((row) => diff.toInsert.includes(Number(row.Id)))
       .map((row) => mirrorRow(row, table.copiedColumns, crmLinksFor(row)));
