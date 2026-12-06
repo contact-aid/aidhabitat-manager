@@ -61,7 +61,9 @@ if (sourceConfig.baseId === targetConfig.baseId) fail('la base source et la base
 const delayMs = Number(env.CRM_MIRROR_REQUEST_DELAY_MS) || 0;
 const source = readOnlyBase(createRest({ ...sourceConfig, delayMs }), sourceConfig.baseId);
 const targetRequest = createRest({ ...targetConfig, delayMs });
-const crm = readOnlyBase(targetRequest, targetConfig.baseId);
+// Tables CRM lues pour le rattachement (Dossiers, Logements, Intervenants) : base CRM par défaut,
+// autre base possible pour une copie d'essai (CRM_MIRROR_CRM_BASE_ID).
+const crm = readOnlyBase(targetRequest, env.CRM_MIRROR_CRM_BASE_ID || targetConfig.baseId);
 const target = mirrorBase(targetRequest, targetConfig.baseId);
 
 if (apply) {

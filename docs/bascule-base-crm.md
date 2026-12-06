@@ -94,6 +94,7 @@ Le lookup `Dossiers.nom_complet` est à recréer à la main (constat du 6 décem
 | `CRM_MIRROR_ALLOW_APPLY=1` | Obligatoire pour `--apply` |
 | `CRM_MIRROR_EXPECTED_TARGET_BASE_ID` | Doit répéter la base cible pour `--apply` |
 | `CRM_MIRROR_CRM_DOSSIERS_TABLE`, `_LOGEMENTS_TABLE`, `_INTERVENANTS_TABLE` | Tables CRM lues (valeurs par défaut : celles de la base CRM au 2 décembre 2026) |
+| `CRM_MIRROR_CRM_BASE_ID` | Base où lire les tables CRM du rattachement (par défaut la base cible ; à régler pour une copie d'essai) |
 | `NOCODB_TABLE_IDS_JSON` | Comme l'API : repère quelles tables sont bénéficiaires, dossiers, logements, ergothérapeutes |
 | `CRM_MIRROR_REQUEST_DELAY_MS` | Pause entre deux écritures |
 
