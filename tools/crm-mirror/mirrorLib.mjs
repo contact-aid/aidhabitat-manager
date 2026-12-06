@@ -52,7 +52,16 @@ export function isScalarColumn(column) {
 // Types que l'API v3 refuse à la création : la valeur est copiée dans un texte.
 // Email, téléphone et lien aussi : la copie ne doit rien valider, une adresse mal saisie dans
 // l'app ne doit pas faire refuser tout un lot.
-export const CREATE_AS_TEXT = new Set(['UUID', 'SpecificDBType', 'Email', 'PhoneNumber', 'URL']);
+// User : le compte NocoDB de l'app n'existe pas dans l'espace du CRM ; on garde son e-mail en texte.
+export const CREATE_AS_TEXT = new Set(['UUID', 'SpecificDBType', 'Email', 'PhoneNumber', 'URL', 'User']);
+
+/** Valeur d'une colonne copiée en texte : un compte (ou une liste de comptes) devient e-mail ou nom. */
+export function asText(value) {
+  if (value === null || value === undefined) return null;
+  if (Array.isArray(value)) return value.map(asText).filter(Boolean).join(', ') || null;
+  if (typeof value === 'object') return String(value.email ?? value.display_name ?? value.id ?? JSON.stringify(value));
+  return String(value);
+}
 
 export function scalarColumnDefinition(column) {
   if (CREATE_AS_TEXT.has(column.uidt)) return { title: column.title, uidt: 'SingleLineText' };
@@ -96,6 +105,7 @@ export function planTable(sourceTable, targetTable, tableKey = '') {
     tableKey,
     columnsToCreate: wanted.filter((column) => !existing.has(norm(column.title))),
     copiedColumns: scalars.map((column) => column.title),
+    textColumns: scalars.filter((column) => CREATE_AS_TEXT.has(column.uidt)).map((column) => column.title),
     relations: relationColumns(sourceTable.columns).map((column) => ({
       title: column.title,
       type: column.colOptions.type,
@@ -128,10 +138,10 @@ export function diffRows(sourceRows, targetRows) {
 }
 
 /** Ligne prête à écrire dans la copie : même Id, colonnes copiées, dates de la source. */
-export function mirrorRow(sourceRow, copiedColumns, crmLinks = {}) {
+export function mirrorRow(sourceRow, copiedColumns, crmLinks = {}, textColumns = []) {
   const row = { Id: Number(sourceRow.Id) };
   for (const title of copiedColumns) {
-    if (Object.hasOwn(sourceRow, title)) row[title] = sourceRow[title];
+    if (Object.hasOwn(sourceRow, title)) row[title] = textColumns.includes(title) ? asText(sourceRow[title]) : sourceRow[title];
   }
   row[SOURCE_UPDATED_AT] = String(sourceRow.UpdatedAt ?? sourceRow.CreatedAt ?? '');
   row[SOURCE_CREATED_AT] = String(sourceRow.CreatedAt ?? '');

@@ -217,9 +217,9 @@ export async function syncTable({ table, source, target, crmLinksFor = () => ({}
     const rows = (await source.rows(table.sourceTableId, { fields, where: `(Id,in,${ids.join(',')})` }))
       .sort((x, y) => Number(x.Id) - Number(y.Id));
     const inserts = rows.filter((row) => toInsert.has(Number(row.Id)))
-      .map((row) => mirrorRow(row, table.copiedColumns, crmLinksFor(row)));
+      .map((row) => mirrorRow(row, table.copiedColumns, crmLinksFor(row), table.textColumns));
     const updates = rows.filter((row) => !toInsert.has(Number(row.Id)))
-      .map((row) => ({ ...mirrorRow(row, table.copiedColumns, crmLinksFor(row)), Id: diff.targetIdOf.get(Number(row.Id)) }));
+      .map((row) => ({ ...mirrorRow(row, table.copiedColumns, crmLinksFor(row), table.textColumns), Id: diff.targetIdOf.get(Number(row.Id)) }));
     if (inserts.length) await inserter.add(inserts);
     if (updates.length) await target.update(table.targetTableId, updates);
   }

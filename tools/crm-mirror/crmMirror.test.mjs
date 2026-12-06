@@ -401,3 +401,12 @@ test('les écritures partent par lots de 10 lignes au plus', async () => {
   assert.equal(created.length, 23);
   assert.deepEqual(sizes, [10, 10, 3, 10, 2]);
 });
+
+test('une colonne « utilisateur NocoDB » est copiée en texte (e-mail du compte)', () => {
+  const plan = planTable({ id: 's', title: 'ergotherapeutes', columns: [{ id: 'u', title: 'User', uidt: 'User' }] }, null, 'ergotherapeutes');
+  assert.deepEqual(plan.columnsToCreate[0], { title: 'User', uidt: 'SingleLineText' });
+  assert.deepEqual(plan.textColumns, ['User']);
+  const row = mirrorRow({ Id: 2, User: [{ id: 'usX', email: 'a@b.fr' }] }, plan.copiedColumns, {}, plan.textColumns);
+  assert.equal(row.User, 'a@b.fr');
+  assert.equal(mirrorRow({ Id: 3, User: null }, plan.copiedColumns, {}, plan.textColumns).User, null);
+});
