@@ -56,6 +56,12 @@ L'outil passe donc entièrement par la v3, pour la base ergo comme pour la base 
 Avant la bascule, sa couche d'accès à NocoDB doit passer aux routes avec la base dans le chemin,
 puis être essayée sur la staging. C'est un chantier à part, à faire avant l'étape « Bascule ».
 
+Dans la copie, les clés étrangères de la source (`beneficiaires_id`, `dossiers_id`, `communes_id`…)
+n'existent pas sous ce nom : les relations recréées portent le nom du lien (`beneficiaire`,
+`dossier`, `commune`…) et NocoDB nomme lui-même la colonne technique. L'API ergo, qui lit ces
+`…_id`, devra lire le lien à la place (ou ces colonnes être renommées) dans le même chantier.
+Le lookup `Dossiers.nom_complet` est à recréer à la main (constat du 6 décembre 2026).
+
 ## Réglages
 
 | Variable | Rôle |

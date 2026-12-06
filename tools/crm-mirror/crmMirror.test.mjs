@@ -82,6 +82,10 @@ test('seules les colonnes de données ordinaires sont copiées', () => {
   assert.equal(isScalarColumn(col('UpdatedAt', 'LastModifiedTime')), false);
   assert.equal(isScalarColumn(col('dossiers', 'Links')), false);
   assert.equal(isScalarColumn(col('beneficiaires_id', 'ForeignKey')), false);
+  // Colonnes de l'app, pas du système : leurs dates viennent de l'iPad.
+  assert.equal(isScalarColumn(col('created_at', 'DateTime')), true);
+  assert.equal(isScalarColumn(col('updated_at', 'DateTime')), true);
+  assert.equal(isScalarColumn(col('CreatedAt', 'CreatedTime', { system: true })), false);
 });
 
 test('le plan nomme les tables « Ergo - » et ajoute les colonnes de rattachement CRM', () => {

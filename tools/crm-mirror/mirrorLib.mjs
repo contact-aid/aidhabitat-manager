@@ -24,7 +24,9 @@ const VIRTUAL_UIDTS = new Set([
 const SYSTEM_UIDTS = new Set([
   'ID', 'CreatedTime', 'LastModifiedTime', 'CreatedBy', 'LastModifiedBy', 'Order', 'ForeignKey', 'Meta', 'Deleted',
 ]);
-const SYSTEM_TITLES = new Set(['id', 'createdat', 'updatedat', 'created_at', 'updated_at', 'nc_order']);
+// Noms réservés par NocoDB. `created_at` / `updated_at` n'en font pas partie : dans la base
+// ergo, ce sont de vraies colonnes Date de l'app (dates venues de l'iPad), à copier.
+const SYSTEM_TITLES = new Set(['id', 'createdat', 'updatedat', 'nc_order']);
 
 export const mirrorTitle = (sourceTitle) => `${MIRROR_PREFIX}${String(sourceTitle || '').trim()}`;
 export const isMirrorTitle = (title) => String(title || '').startsWith(MIRROR_PREFIX);
