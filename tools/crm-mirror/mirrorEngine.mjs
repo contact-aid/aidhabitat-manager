@@ -34,8 +34,10 @@ export async function applySchema({ plan, source, target, log = () => {} }) {
   // 1. Tables et colonnes ordinaires.
   for (const table of plan.tables) {
     if (!table.targetTableId) {
+      // La première colonne part avec la table : NocoDB n'ajoute alors pas de colonne « Titre ».
+      const first = table.columnsToCreate.shift();
       const created = await target.createTable(table.targetTitle, [
-        { title: 'Id', column_name: 'id', uidt: 'ID', pk: true, ai: true },
+        { title: 'Id', column_name: 'id', uidt: 'ID', pk: true, ai: true }, ...(first ? [first] : []),
       ]);
       table.targetTableId = created.id;
       log(`table créée ${table.targetTitle}`);

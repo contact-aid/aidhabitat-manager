@@ -40,7 +40,11 @@ export function isScalarColumn(column) {
 }
 
 /** Définition de colonne à créer dans la table copiée : titre, type et options, sans identifiants. */
+// Types que l'API v3 refuse à la création : la valeur est copiée dans un texte.
+const CREATE_AS_TEXT = new Set(['UUID', 'SpecificDBType']);
+
 export function scalarColumnDefinition(column) {
+  if (CREATE_AS_TEXT.has(column.uidt)) return { title: column.title, uidt: 'SingleLineText' };
   const definition = { title: column.title, uidt: column.uidt };
   const options = column.options && typeof column.options === 'object' ? structuredClone(column.options) : null;
   if (options?.choices) options.choices = options.choices.map(({ title, color }) => ({ title, color }));

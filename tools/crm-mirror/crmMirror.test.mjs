@@ -274,3 +274,8 @@ test('les colonnes nommées par NocoDB reprennent le nom de la source', async ()
   await alignGeneratedColumns({ plan, source, target, targetIdBySource: new Map([['s1', 't1'], ['s2', 't2']]) });
   assert.deepEqual((await target.table('t1')).columns.map((c) => c.title), ['beneficiaires_id', 'beneficiaire']);
 });
+
+test('une colonne UUID est créée comme texte, que l’API v3 accepte', () => {
+  const plan = planTable({ id: 'e', title: 'Epci', columns: [col('uuid_source', 'UUID', { options: { default: 'x' } })] }, null, '');
+  assert.deepEqual(plan.columnsToCreate[0], { title: 'uuid_source', uidt: 'SingleLineText' });
+});
