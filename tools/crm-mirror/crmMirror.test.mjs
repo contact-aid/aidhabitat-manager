@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { applySchema, buildPlan, compareBases, crmLinker, syncLinks, syncTable, tableKeysById } from './mirrorEngine.mjs';
+import {
+  FILLER_MARK, applySchema, buildPlan, compareBases, crmLinker, idKeepingInserter, syncLinks, syncTable, tableKeysById,
+} from './mirrorEngine.mjs';
 import {
   SOURCE_UPDATED_AT, assertWritableTarget, crmDossierKey, diffRows, isScalarColumn, matchCrmDossier,
   indexCrmDossiers, matchIntervenant, mirrorRow, planTable,
@@ -34,7 +36,14 @@ function memoryBase(baseId, tables = []) {
     },
     async retypeColumn(tableId, columnId, uidt) { state.get(tableId).columns.find((c) => c.id === columnId).uidt = uidt; },
     async renameColumn(tableId, columnId, title) { state.get(tableId).columns.find((c) => c.id === columnId).title = title; },
-    async insert(tableId, rows) { state.get(tableId).rows.push(...rows.map((row) => ({ ...row }))); return rows.map(({ Id }) => ({ Id })); },
+    // Comme NocoDB : l'Id envoyé est ignoré, un compteur qui ne recule jamais donne le numéro.
+    async insert(tableId, rows) {
+      const t = state.get(tableId);
+      t.seq ??= Math.max(0, ...t.rows.map((row) => row.Id));
+      const created = rows.map(({ Id, ...row }) => ({ ...row, Id: (t.seq += 1) }));
+      t.rows.push(...created);
+      return created.map(({ Id }) => ({ Id }));
+    },
     async update(tableId, rows) {
       const table = state.get(tableId);
       for (const row of rows) Object.assign(table.rows.find((r) => r.Id === row.Id), row);
@@ -305,4 +314,33 @@ test('le message d’erreur de NocoDB est gardé, tronqué', async () => {
   const request = createRest({ url: 'https://n.example', token: 't', retries: 0, fetchImpl });
   await assert.rejects(() => request('POST', '/api/v3/data/b/t/records', []), (error) =>
     /^HTTP 422 POST \/api\/v3\/data\/b\/t\/records : Invalid field x+$/.test(error.message) && error.message.length < 400);
+});
+
+test('les lignes gardent leur numéro d’origine malgré les trous et une ligne déjà là', async () => {
+  const target = memoryBase('crm', [{ id: 'tE', title: 'Ergo - X', columns: [], rows: [{ Id: 1, nom: 'égarée' }] }]);
+  const inserter = idKeepingInserter({ target, tableId: 'tE', title: 'Ergo - X', batchSize: 3 });
+  await inserter.add([{ Id: 7, nom: 'g' }, { Id: 4, nom: 'd' }]);
+  await inserter.add([{ Id: 15, nom: 'o' }]);
+  const rows = target.state.get('tE').rows;
+  assert.deepEqual(rows.map((r) => [r.Id, r.nom]), [[1, 'égarée'], [4, 'd'], [7, 'g'], [15, 'o']]);
+  assert.equal(rows.some((r) => r[SOURCE_UPDATED_AT] === FILLER_MARK), false);
+});
+
+test('une ligne dont le numéro est déjà passé arrête la copie', async () => {
+  const target = memoryBase('crm', [{ id: 'tE', title: 'Ergo - X', columns: [], rows: [{ Id: 5 }] }]);
+  const inserter = idKeepingInserter({ target, tableId: 'tE', title: 'Ergo - X' });
+  await assert.rejects(inserter.add([{ Id: 3 }]), /Id non conservé.*recréer/);
+  assert.deepEqual(target.state.get('tE').rows.map((r) => r.Id), [5]);
+});
+
+test('la copie remplace la ligne égarée et recrée les lignes à leur numéro', async () => {
+  const source = memoryBase('src', [{ id: 'sB', title: 'beneficiaires', columns: [], rows: [
+    { Id: 1, nom: 'un', UpdatedAt: '2026-01-01' }, { Id: 54, nom: 'cinquante-quatre', UpdatedAt: '2026-01-02' },
+  ] }]);
+  const target = memoryBase('crm', [{ id: 'tB', title: 'Ergo - beneficiaires', columns: [], rows: [
+    { Id: 1, nom: 'cinquante-quatre', [SOURCE_UPDATED_AT]: '2026-01-02' },
+  ] }]);
+  const table = { sourceTableId: 'sB', targetTableId: 'tB', targetTitle: 'Ergo - beneficiaires', copiedColumns: ['nom'] };
+  await syncTable({ table, source, target, full: true });
+  assert.deepEqual(target.state.get('tB').rows.map((r) => [r.Id, r.nom]).sort((a, b) => a[0] - b[0]), [[1, 'un'], [54, 'cinquante-quatre']]);
 });

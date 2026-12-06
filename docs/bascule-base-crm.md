@@ -25,7 +25,12 @@ Garanties :
 - Dans la base CRM, seules les tables dont le nom commence par « Ergo - » peuvent être écrites.
   Les tables Dossiers, Logements et Intervenants du CRM sont seulement lues.
 - Les `Id` de la source sont conservés : l'identifiant d'un bénéficiaire dans l'iPad peut en
-  dépendre. Si NocoDB attribue un autre `Id`, la copie s'arrête.
+  dépendre. L'API v3 ignore l'`Id` envoyé et prend le suivant de son compteur : la copie crée
+  donc les lignes dans l'ordre croissant et comble les trous par des lignes « bouche-trou »
+  (`ergo_source_updated_at = __reserve__`) effacées aussitôt. Chaque `Id` rendu est vérifié ; au
+  moindre écart la copie s'arrête. Si une ligne doit reprendre un numéro déjà dépassé par le
+  compteur, il faut vider et recréer la table « Ergo - … » concernée. Un bouche-trou resté après
+  un arrêt brutal est effacé à la copie suivante (absent de la source).
 - Les mots de passe des comptes ergo (`mot_de_passe`) ne sont copiés qu'avec
   `--avec-mots-de-passe`, réservé à la copie finale de la bascule.
 - Le rattachement au CRM se fait par de simples colonnes numériques (`crm_dossier_id`,

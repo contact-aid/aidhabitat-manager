@@ -184,26 +184,84 @@ export async function syncTable({ table, source, target, crmLinksFor = () => ({}
   }
   const diff = diffRows(sourceLight, targetLight);
   const changedIds = new Set([...diff.toInsert, ...diff.toUpdate]);
-  const wanted = full ? sourceLight.map((row) => Number(row.Id)) : [...changedIds];
+  const toInsert = new Set(diff.toInsert);
+  const wanted = (full ? sourceLight.map((row) => Number(row.Id)) : [...changedIds]).sort((a, b) => a - b);
   const fields = ['Id', 'CreatedAt', 'UpdatedAt', ...table.copiedColumns];
+  const inserter = idKeepingInserter({ target, tableId: table.targetTableId, title: table.targetTitle });
   // Un premier lot d'une seule ligne : une erreur y désigne une ligne précise.
   const batches = wanted.length ? [wanted.slice(0, 1), ...chunk(wanted.slice(1), 100)] : [];
   for (const ids of batches) {
-    const rows = await source.rows(table.sourceTableId, { fields, where: `(Id,in,${ids.join(',')})` });
-    const inserts = rows.filter((row) => diff.toInsert.includes(Number(row.Id)))
+    const rows = (await source.rows(table.sourceTableId, { fields, where: `(Id,in,${ids.join(',')})` }))
+      .sort((a, b) => Number(a.Id) - Number(b.Id));
+    const inserts = rows.filter((row) => toInsert.has(Number(row.Id)))
       .map((row) => mirrorRow(row, table.copiedColumns, crmLinksFor(row)));
-    const updates = rows.filter((row) => !diff.toInsert.includes(Number(row.Id)))
+    const updates = rows.filter((row) => !toInsert.has(Number(row.Id)))
       .map((row) => mirrorRow(row, table.copiedColumns, crmLinksFor(row)));
-    if (inserts.length) {
-      const created = await target.insert(table.targetTableId, inserts);
-      const lost = created.map((row, i) => [Number(row.Id), inserts[i].Id]).filter(([got, sent]) => got !== sent);
-      if (lost.length) throw new Error(`${table.targetTitle} : Id non conservé (${lost[0][1]} devenu ${lost[0][0]}). Copie arrêtée.`);
-    }
+    if (inserts.length) await inserter.add(inserts);
     if (updates.length) await target.update(table.targetTableId, updates);
   }
   for (const ids of chunk(diff.toDelete, 100)) await target.remove(table.targetTableId, ids);
   log(`${table.targetTitle} : +${diff.toInsert.length} ~${diff.toUpdate.length} -${diff.toDelete.length}`);
   return { ...diff, linkIds: full ? wanted : [...changedIds] };
+}
+
+/** Ligne « bouche-trou » : sert seulement à faire avancer la numérotation, effacée aussitôt. */
+export const FILLER_MARK = '__reserve__';
+
+/**
+ * NocoDB choisit lui-même le numéro (Id) d'une ligne créée : le suivant de son compteur.
+ * Pour que chaque ligne garde son numéro d'origine, on crée les lignes dans l'ordre croissant
+ * et on comble les trous par des lignes « bouche-trou » effacées juste après.
+ * Chaque numéro rendu est vérifié ; au moindre écart la copie s'arrête.
+ */
+export function idKeepingInserter({ target, tableId, title, batchSize = 100 }) {
+  let next = null; // numéro que NocoDB donnera à la prochaine ligne créée
+  let lastId = 0;
+  const strip = ({ Id, ...fields }) => fields;
+  const filler = () => ({ [SOURCE_UPDATED_AT]: FILLER_MARK });
+  const tooLate = (id, at) => new Error(
+    `${title} : Id non conservé (la ligne ${id} ne peut plus reprendre son numéro, NocoDB en est à ${at}). `
+    + 'Copie arrêtée : il faut vider et recréer cette table.');
+
+  async function probe(row) {
+    const [created] = await target.insert(tableId, [strip(row)]);
+    const got = Number(created?.Id);
+    if (got === row.Id) { next = got + 1; return true; }
+    await target.remove(tableId, [got]);
+    if (!(got < row.Id)) throw tooLate(row.Id, got);
+    next = got + 1;
+    return false;
+  }
+
+  return {
+    async add(rows) {
+      const sorted = [...rows].sort((a, b) => a.Id - b.Id);
+      let i = 0;
+      while (i < sorted.length) {
+        if (sorted[i].Id <= lastId) throw new Error(`${title} : lignes à créer hors de l'ordre croissant (${sorted[i].Id}).`);
+        if (next === null) {
+          if (await probe(sorted[i])) { lastId = sorted[i].Id; i += 1; }
+          continue;
+        }
+        if (sorted[i].Id < next) throw tooLate(sorted[i].Id, next);
+        const payload = [];
+        const expected = [];
+        for (let id = next; payload.length < batchSize && i < sorted.length; id += 1) {
+          if (sorted[i].Id === id) { payload.push(strip(sorted[i])); lastId = id; i += 1; } else payload.push(filler());
+          expected.push(id);
+        }
+        const created = await target.insert(tableId, payload);
+        const got = created.map((row) => Number(row.Id));
+        const fillerIds = got.filter((_, k) => payload[k][SOURCE_UPDATED_AT] === FILLER_MARK);
+        if (fillerIds.length) await target.remove(tableId, fillerIds);
+        const bad = expected.findIndex((id, k) => got[k] !== id);
+        if (bad !== -1 || got.length !== expected.length) {
+          throw new Error(`${title} : Id non conservé (${expected[bad === -1 ? got.length : bad]} devenu ${got[bad] ?? 'absent'}). Copie arrêtée.`);
+        }
+        next = expected[expected.length - 1] + 1;
+      }
+    },
+  };
 }
 
 /** Recopie les liens entre lignes pour les lignes touchées (côté « a plusieurs » uniquement). */
