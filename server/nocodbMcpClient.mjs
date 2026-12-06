@@ -9,6 +9,7 @@ import {
   parseNocodbRestTimeoutMs,
   shouldFallbackToRestAfterMcpError,
 } from './nocodbRequestDeadline.mjs';
+import { baseRoutesMode, requestOnV3Base } from './nocodbBaseRoutes.mjs';
 
 dotenv.config({ path: '.env.local' });
 dotenv.config();
@@ -143,7 +144,33 @@ const buildRestUrl = (path, query = {}) => {
   return url;
 };
 
+// Base au format NocoDB v3 (base CRM) : NOCODB_BASE_ROUTES=v3 traduit les routes « par table »
+// en routes qui portent la base (voir nocodbBaseRoutes.mjs). Absent : comportement inchangé.
+const BASE_ROUTES_MODE = baseRoutesMode(process.env);
+
 const restRequest = async (method, path, { query, body, expectedStatuses = [200] } = {}) => {
+  if (BASE_ROUTES_MODE === 'v3' && BASE_ID) {
+    const queryString = query
+      ? new URLSearchParams(Object.entries(query).filter(([, value]) => value != null && value !== '')
+        .map(([key, value]) => [key, String(value)])).toString()
+      : '';
+    const fullPath = queryString ? `${path}${path.includes('?') ? '&' : '?'}${queryString}` : path;
+    const translated = await requestOnV3Base({
+      method,
+      path: fullPath,
+      body,
+      baseId: BASE_ID,
+      send: (sendMethod, sendPath, sendBody) => rawRestRequest(sendMethod, sendPath, {
+        body: sendBody,
+        expectedStatuses: [200, 201],
+      }),
+    });
+    if (translated !== undefined) return translated;
+  }
+  return rawRestRequest(method, path, { query, body, expectedStatuses });
+};
+
+const rawRestRequest = async (method, path, { query, body, expectedStatuses = [200] } = {}) => {
   if (!API_ROOT || !REST_AUTH_VALUE) {
     throw new Error('REST NocoDB non configuré');
   }

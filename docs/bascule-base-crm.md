@@ -64,15 +64,25 @@ répondent qu'aux routes où la base figure dans le chemin : `/api/v3/meta/bases
 (`/api/v2/tables/<table>/records`, `/api/v2/meta/tables/<table>`) y répondent 404.
 L'outil passe donc entièrement par la v3, pour la base ergo comme pour la base CRM.
 
-**Conséquence pour la bascule** : l'API ergo appelle aujourd'hui les routes v2 par table seule
-(et quelques routes v1 `bulk`). Branchée telle quelle sur la base CRM, elle recevrait des 404.
-Avant la bascule, sa couche d'accès à NocoDB doit passer aux routes avec la base dans le chemin,
-puis être essayée sur la staging. C'est un chantier à part, à faire avant l'étape « Bascule ».
+**Pourquoi** (vérifié le 6 décembre 2026) : la base CRM est une base NocoDB « version 3 », la base
+ergo une « version 2 ». Même espace de travail, même type de source : seule la version change.
+Sur une base v3, les routes qui ne donnent que la table (v2 `/tables/<T>`, v1 et v2
+`/meta/tables/<T>`) répondent 404 avec n'importe quel jeton ; `/api/v1/db/data/noco/<base>/<T>`
+et toutes les routes v3 répondent.
 
-Dans la copie, les clés étrangères de la source (`beneficiaires_id`, `dossiers_id`, `communes_id`…)
-n'existent pas sous ce nom : les relations recréées portent le nom du lien (`beneficiaire`,
-`dossier`, `commune`…) et NocoDB nomme lui-même la colonne technique. L'API ergo, qui lit ces
-`…_id`, devra lire le lien à la place (ou ces colonnes être renommées) dans le même chantier.
+**Côté API ergo** : `server/nocodbBaseRoutes.mjs`, branché dans `server/nocodbMcpClient.mjs`
+(point de passage unique des appels REST de l'API). Avec `NOCODB_BASE_ROUTES=v3` :
+lectures → v1 avec base (réponse identique à v2), écritures → v3 avec base par lots de 10,
+méta → v3 remise au format v2. Sans cette variable, rien ne change. Les mises à jour
+conditionnelles `/api/v1/db/data/bulk/noco/<base>/<table>/all?where=…` (garde de la synchro)
+passent telles quelles : **à vérifier sur une base v3 avant toute bascule**.
+
+**Clés étrangères** : NocoDB cache les `…_id` d'une base v3. La copie garde donc une vraie
+colonne numérique du même nom (`beneficiaires_id`, `dossiers_id`…), remplie depuis la source :
+l'API les lit, les filtre et les écrit comme aujourd'hui. Les liens « Ergo - » (`beneficiaire`…)
+restent tenus par la copie jusqu'à la bascule ; après, il faudra que l'API les tienne aussi
+ou qu'ils soient recalculés (phase B).
+
 Le lookup `Dossiers.nom_complet` est à recréer à la main (constat du 6 décembre 2026).
 
 ## Réglages
