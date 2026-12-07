@@ -87,12 +87,41 @@ class RunnerTests: XCTestCase {
     plugin.finish { completions += 1 }
     // Lifted before the dismissal, so landscape-only Flutter never meets it.
     XCTAssertNil(DocumentScannerPlugin.scannerOrientationMask)
-    await settle(2)
+    // Camera fade-out, host rotation (or its 1.5 s deadline), host fade-out.
+    await settle(3.5)
     XCTAssertNil(window.rootViewController!.presentedViewController)
     XCTAssertNil(DocumentScannerPlugin.scannerOrientationMask)
     XCTAssertEqual(completions, 1)
     XCTAssertNotNil(requestedOrientation)
     XCTAssertTrue(requestedOrientation.map { !$0.intersection(.landscape).isEmpty } ?? false)
+  }
+
+  func testScanPagesAreCompressedToReadableA4() throws {
+    // A 12 MP camera page, the size VisionKit hands over.
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    let page = UIGraphicsImageRenderer(size: CGSize(width: 3024, height: 4032), format: format).image { context in
+      UIColor.white.setFill()
+      context.fill(CGRect(x: 0, y: 0, width: 3024, height: 4032))
+      for line in 0 ..< 80 {
+        UIColor(white: CGFloat(line % 7) / 10, alpha: 1).setFill()
+        context.fill(CGRect(x: 200, y: 200 + line * 45, width: 2600 - line * 13, height: 18))
+      }
+    }
+    let jpeg = try ScanPdfCompressor.compressedJpeg(page)
+    let reduced = try XCTUnwrap(UIImage(data: jpeg))
+    XCTAssertEqual(max(reduced.size.width, reduced.size.height), ScanPdfCompressor.maxPixelSide)
+    XCTAssertEqual(ScanPdfCompressor.pageSize(forPixels: reduced.size).width, 595)
+
+    let url = try ScanPdfCompressor.write(pageCount: 3) { _ in page }
+    defer { try? FileManager.default.removeItem(at: url) }
+    let bytes = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)
+    XCTAssertLessThan(bytes.intValue, 3 * 1_000_000)
+    let document = try XCTUnwrap(CGPDFDocument(url as CFURL))
+    XCTAssertEqual(document.numberOfPages, 3)
+    let box = try XCTUnwrap(document.page(at: 1)).getBoxRect(.mediaBox)
+    XCTAssertEqual(box.width, 595)
+    XCTAssertEqual(box.height, 793)
   }
 
   func testImmediateCancellationPreventsDelayedCamera() async {

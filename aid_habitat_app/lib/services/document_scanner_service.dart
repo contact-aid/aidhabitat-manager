@@ -54,6 +54,9 @@ class DocumentScannerService {
     }
   }
 
+  /// Native VisionKit scan in portrait. The screen turns to portrait when the
+  /// scanner opens and back to landscape before Flutter shows again; pages are
+  /// compressed natively (about 200 dpi, JPEG) into a light, readable PDF.
   Future<ScannedDocumentResult?> scanToPdf() async {
     if (!isNativeScannerSupported) return null;
     try {
