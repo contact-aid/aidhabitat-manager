@@ -246,22 +246,59 @@ import UIKit
   }
 }
 
-/// Keeps capture alive when Flutter switches screens or iPad locks. Audio is
-/// committed in one-minute M4A segments; no speech model runs on the device.
-final class VisitRecorder: NSObject, FlutterPlugin, AVAudioRecorderDelegate {
-  private var recorder: AVAudioRecorder?
+/// Enregistrement continu d'une visite. Le micro est capté par un seul
+/// AVAudioEngine qui ne s'arrête pas entre deux extraits : seul le fichier
+/// change toutes les 60 s (le serveur refuse les extraits de plus de 90 s).
+///
+/// L'ancienne version relançait un AVAudioRecorder par minute
+/// (`record(forDuration: 60)`). Quand cette relance échouait, iPad verrouillé
+/// ou app en arrière-plan, ou qu'une interruption survenait (appel, Siri,
+/// dictée, appareil photo), toute la visite s'arrêtait net : d'où des
+/// enregistrements de 1 ou 5 min. Désormais une interruption met la capture
+/// en pause et elle reprend seule dans la même visite.
+final class VisitRecorder: NSObject, FlutterPlugin {
+  private static let sampleRate = 24_000.0
+  private static let segmentFrames = AVAudioFramePosition(60 * sampleRate)
+  /// Un reste de moins d'une seconde n'apporte rien et peut faire échouer
+  /// la transcription : il reste sur l'iPad mais n'est pas envoyé.
+  private static let minimumSegmentSeconds = 1.0
+  private static let maxSegments = 240 // 4 h, limite du serveur
+
+  private let io = DispatchQueue(label: "aidhabitat.visit-recorder")
+  private let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32,
+    sampleRate: VisitRecorder.sampleRate, channels: 1, interleaved: false)!
+  private var engine = AVAudioEngine()
+  private var lastResumeAttempt = Date.distantPast
+
+  // Protégés par `io`.
+  private var file: AVAudioFile?
+  private var fileName: String?
+  private var fileFrames: AVAudioFramePosition = 0
   private var sessionID: String?
   private var active = false
+  private var paused = false
   private var interrupted = false
   private var segments: [[String: Any]] = []
   private var segmentIndex = 0
+  private var level: Float = 0
 
   static func register(with registrar: FlutterPluginRegistrar) {
     let instance = VisitRecorder()
     let channel = FlutterMethodChannel(name: "aidhabitat/visit_recorder", binaryMessenger: registrar.messenger())
     registrar.addMethodCallDelegate(instance, channel: channel)
-    NotificationCenter.default.addObserver(instance, selector: #selector(instance.audioInterrupted),
+    let center = NotificationCenter.default
+    center.addObserver(instance, selector: #selector(instance.audioInterrupted),
       name: AVAudioSession.interruptionNotification, object: nil)
+    center.addObserver(instance, selector: #selector(instance.mediaServicesReset),
+      name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+    center.addObserver(instance, selector: #selector(instance.appBecameActive),
+      name: UIApplication.didBecomeActiveNotification, object: nil)
+    instance.observeEngine()
+  }
+
+  private func observeEngine() {
+    NotificationCenter.default.addObserver(self, selector: #selector(engineConfigurationChanged),
+      name: .AVAudioEngineConfigurationChange, object: engine)
   }
 
   private func folder(_ id: String) throws -> URL {
@@ -277,7 +314,7 @@ final class VisitRecorder: NSObject, FlutterPlugin, AVAudioRecorderDelegate {
     let args = call.arguments as? [String: Any] ?? [:]
     switch call.method {
     case "start":
-      guard !active, let id = args["id"] as? String else {
+      guard !io.sync(execute: { active }), let id = args["id"] as? String else {
         result(FlutterError(code: "busy", message: "Un enregistrement est déjà actif.", details: nil)); return
       }
       AVAudioSession.sharedInstance().requestRecordPermission { granted in
@@ -293,47 +330,49 @@ final class VisitRecorder: NSObject, FlutterPlugin, AVAudioRecorderDelegate {
               attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
             var values = URLResourceValues(); values.isExcludedFromBackup = true
             var protectedDir = dir; try protectedDir.setResourceValues(values)
-            let audio = AVAudioSession.sharedInstance()
-            try audio.setCategory(.record, mode: .default)
-            try audio.setActive(true)
-            self.sessionID = id; self.segmentIndex = 0; self.segments = []
-            self.active = true; self.interrupted = false
-            try self.recordNext()
+            self.io.sync {
+              self.sessionID = id; self.segmentIndex = 0; self.segments = []
+              self.active = true; self.paused = false; self.interrupted = false
+              self.file = nil; self.fileName = nil; self.fileFrames = 0; self.level = 0
+            }
+            try self.startEngine()
             result(self.snapshot())
           } catch {
-            self.active = false
+            self.stopEngine()
+            self.io.sync { self.active = false }
             try? AVAudioSession.sharedInstance().setActive(false)
             result(FlutterError(code: "start_failed", message: "L’enregistrement n’a pas pu démarrer. Vérifie l’espace disponible.", details: nil))
           }
         }
       }
     case "status":
-      recorder?.updateMeters()
+      if io.sync(execute: { active && paused }),
+        Date().timeIntervalSince(lastResumeAttempt) > 2 {
+        resume()
+      }
       result(snapshot())
     case "stop":
-      active = false
-      if let recording = recorder {
-        let duration = recording.currentTime
-        recording.stop()
-        finishSegment(recording.url, duration: duration)
-      }
-      recorder = nil
+      stopEngine()
+      io.sync { closeSegment(); active = false; paused = false; level = 0 }
       try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
       result(snapshot())
     case "recover":
       do {
         guard let id = args["id"] as? String else { throw NSError(domain: "VisitRecorder", code: 3) }
-        if id == sessionID && active { result(snapshot()); return }
+        if io.sync(execute: { id == sessionID && active }) { result(snapshot()); return }
         let dir = try folder(id)
         let files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
           .filter { $0.pathExtension == "m4a" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
         var recovered: [[String: Any]] = []
         for file in files {
-          // Retain unreadable files for recovery; never silently delete audio.
-          let audio = try AVAudioPlayer(contentsOf: file)
-          if audio.duration > 0 { recovered.append(["name": file.lastPathComponent, "duration": audio.duration]) }
+          // Un extrait illisible (app coupée pendant l'écriture) reste sur
+          // l'iPad mais ne bloque plus la récupération des autres.
+          guard let audio = try? AVAudioPlayer(contentsOf: file),
+            audio.duration >= VisitRecorder.minimumSegmentSeconds else { continue }
+          recovered.append(["name": file.lastPathComponent, "duration": audio.duration])
         }
-        result(["active": false, "interrupted": true, "segments": recovered, "level": 0, "duration": recovered.reduce(0.0) { $0 + ($1["duration"] as? Double ?? 0) }])
+        result(["active": false, "paused": false, "interrupted": true, "segments": recovered, "level": 0,
+          "duration": recovered.reduce(0.0) { $0 + ($1["duration"] as? Double ?? 0) }])
       } catch {
         result(FlutterError(code: "recovery_failed", message: "L’audio est conservé sur cet iPad, mais sa récupération nécessite une vérification.", details: nil))
       }
@@ -344,58 +383,161 @@ final class VisitRecorder: NSObject, FlutterPlugin, AVAudioRecorderDelegate {
         let data = try Data(contentsOf: folder(id).appendingPathComponent(name))
         result(FlutterStandardTypedData(bytes: data))
       } catch { result(FlutterError(code: "read_failed", message: "Extrait audio indisponible sur cet iPad.", details: nil)) }
+    case "discard":
+      // Supprime l'audio d'une visite terminée jugée trop courte (< 2 min).
+      do {
+        guard let id = args["id"] as? String, !io.sync(execute: { id == sessionID && active }) else {
+          throw NSError(domain: "VisitRecorder", code: 6)
+        }
+        let dir = try folder(id)
+        if FileManager.default.fileExists(atPath: dir.path) { try FileManager.default.removeItem(at: dir) }
+        result(true)
+      } catch { result(FlutterError(code: "discard_failed", message: "L’audio n’a pas pu être supprimé.", details: nil)) }
     default: result(FlutterMethodNotImplemented)
     }
   }
 
-  private func recordNext() throws {
-    guard let id = sessionID, segmentIndex < 240 else { active = false; return }
-    let url = try folder(id).appendingPathComponent(String(format: "%04d.m4a", segmentIndex))
-    let recording = try AVAudioRecorder(url: url, settings: [
-      AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 24000,
-      AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 48000,
-      AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
-    ])
-    recording.delegate = self; recording.isMeteringEnabled = true
-    guard recording.record(forDuration: 60) else { throw NSError(domain: "VisitRecorder", code: 5) }
-    try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: url.path)
-    recorder = recording; segmentIndex += 1
+  // MARK: Moteur audio (fil principal)
+
+  private func startEngine() throws {
+    let audio = AVAudioSession.sharedInstance()
+    try audio.setCategory(.record, mode: .default)
+    try audio.setActive(true)
+    let input = engine.inputNode
+    let format = input.outputFormat(forBus: 0)
+    guard format.sampleRate > 0, format.channelCount > 0,
+      let converter = AVAudioConverter(from: format, to: pcmFormat) else {
+      throw NSError(domain: "VisitRecorder", code: 7)
+    }
+    input.removeTap(onBus: 0)
+    input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
+      self?.capture(buffer, converter: converter)
+    }
+    engine.prepare()
+    do { try engine.start() } catch { input.removeTap(onBus: 0); throw error }
   }
 
-  private func finishSegment(_ url: URL, duration: TimeInterval) {
-    guard duration > 0, !segments.contains(where: { $0["name"] as? String == url.lastPathComponent }) else { return }
-    segments.append(["name": url.lastPathComponent, "duration": duration])
+  private func stopEngine() {
+    engine.inputNode.removeTap(onBus: 0)
+    if engine.isRunning { engine.stop() }
   }
 
-  func audioRecorderDidFinishRecording(_ recording: AVAudioRecorder, successfully flag: Bool) {
-    if flag {
-      let duration = (try? AVAudioPlayer(contentsOf: recording.url).duration) ?? 60
-      finishSegment(recording.url, duration: duration)
-    } else { active = false; interrupted = true }
-    if active {
-      do { try recordNext() } catch { active = false; interrupted = true }
+  /// Ferme l'extrait en cours et met la visite en pause, sans la terminer.
+  private func pause() {
+    stopEngine()
+    io.sync {
+      guard active else { return }
+      closeSegment(); paused = true; interrupted = true; level = 0
     }
   }
 
-  func audioRecorderEncodeErrorDidOccur(_ recorder: AVAudioRecorder, error: Error?) {
-    active = false; interrupted = true
+  private func resume() {
+    guard io.sync(execute: { active && paused }) else { return }
+    lastResumeAttempt = Date()
+    do {
+      try startEngine()
+      io.sync { paused = false }
+    } catch {
+      stopEngine()
+    }
   }
 
   @objc private func audioInterrupted(_ notification: Notification) {
-    guard let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-      type == AVAudioSession.InterruptionType.began.rawValue else { return }
-    interrupted = true; active = false
-    if let recording = recorder {
-      let duration = recording.currentTime; recording.stop(); finishSegment(recording.url, duration: duration)
+    guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+      let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+    DispatchQueue.main.async {
+      if type == .began { self.pause() } else { self.resume() }
     }
-    recorder = nil
+  }
+
+  @objc private func engineConfigurationChanged(_ notification: Notification) {
+    // Changement de micro (casque, AirPods) ou de fréquence : le moteur s'est
+    // arrêté. On repart aussitôt avec le nouveau format d'entrée.
+    DispatchQueue.main.async {
+      guard !self.engine.isRunning, self.io.sync(execute: { self.active && !self.paused }) else { return }
+      self.pause(); self.resume()
+    }
+  }
+
+  @objc private func mediaServicesReset(_ notification: Notification) {
+    DispatchQueue.main.async {
+      self.pause()
+      NotificationCenter.default.removeObserver(self, name: .AVAudioEngineConfigurationChange, object: self.engine)
+      self.engine = AVAudioEngine()
+      self.observeEngine()
+      self.resume()
+    }
+  }
+
+  @objc private func appBecameActive(_ notification: Notification) {
+    DispatchQueue.main.async { self.resume() }
+  }
+
+  // MARK: Écriture (fil audio puis `io`)
+
+  private func capture(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter) {
+    let ratio = pcmFormat.sampleRate / buffer.format.sampleRate
+    let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1024
+    guard let output = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: capacity) else { return }
+    var supplied = false
+    var conversionError: NSError?
+    converter.convert(to: output, error: &conversionError) { _, status in
+      if supplied { status.pointee = .noDataNow; return nil }
+      supplied = true; status.pointee = .haveData; return buffer
+    }
+    guard conversionError == nil, output.frameLength > 0, let samples = output.floatChannelData?[0] else { return }
+    var sum: Float = 0
+    for i in 0..<Int(output.frameLength) { sum += samples[i] * samples[i] }
+    let rms = (sum / Float(output.frameLength)).squareRoot()
+    io.async { self.write(output, rms: rms) }
+  }
+
+  private func write(_ buffer: AVAudioPCMBuffer, rms: Float) {
+    guard active, !paused, let id = sessionID else { return }
+    level = rms
+    do {
+      if file == nil {
+        guard segmentIndex < VisitRecorder.maxSegments else {
+          // Durée maximale atteinte : l'app termine la visite proprement.
+          active = false; return
+        }
+        let url = try folder(id).appendingPathComponent(String(format: "%04d.m4a", segmentIndex))
+        let next = try AVAudioFile(forWriting: url, settings: [
+          AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: VisitRecorder.sampleRate,
+          AVNumberOfChannelsKey: 1, AVEncoderBitRateKey: 48000,
+          AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
+        ], commonFormat: .pcmFormatFloat32, interleaved: false)
+        try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: url.path)
+        file = next; fileName = url.lastPathComponent; fileFrames = 0; segmentIndex += 1
+      }
+      try file?.write(from: buffer)
+      fileFrames += AVAudioFramePosition(buffer.frameLength)
+      if fileFrames >= VisitRecorder.segmentFrames { closeSegment() }
+    } catch {
+      // Écriture impossible (disque plein…) : on ferme l'extrait et on
+      // retente un nouveau fichier au tampon suivant, sans couper la visite.
+      closeSegment(); interrupted = true
+    }
+  }
+
+  /// À appeler sur `io`.
+  private func closeSegment() {
+    guard let current = file, let name = fileName else { return }
+    current.close()
+    let duration = Double(fileFrames) / VisitRecorder.sampleRate
+    file = nil; fileName = nil; fileFrames = 0
+    if duration >= VisitRecorder.minimumSegmentSeconds {
+      segments.append(["name": name, "duration": duration])
+    }
   }
 
   private func snapshot() -> [String: Any] {
-    let duration = segments.reduce(0.0) { $0 + ($1["duration"] as? Double ?? 0) }
-    let power = recorder?.averagePower(forChannel: 0) ?? -160
-    return ["id": sessionID ?? "", "active": active, "interrupted": interrupted,
-      "segments": segments, "duration": duration + (active ? (recorder?.currentTime ?? 0) : 0),
-      "level": active ? min(1.0, pow(10.0, Double(power) / 20.0)) : 0]
+    io.sync {
+      let saved = segments.reduce(0.0) { $0 + ($1["duration"] as? Double ?? 0) }
+      let current = Double(fileFrames) / VisitRecorder.sampleRate
+      return ["id": sessionID ?? "", "active": active, "paused": paused, "interrupted": interrupted,
+        "segments": segments, "duration": saved + current,
+        "level": active && !paused ? Double(min(1, level)) : 0]
+    }
   }
 }

@@ -6,6 +6,7 @@ import 'package:speech_to_text/speech_recognition_error.dart';
 import 'package:speech_to_text/speech_recognition_result.dart';
 import 'package:speech_to_text/speech_to_text.dart' as stt;
 
+import '../services/visit_assistant_service.dart';
 import '../services/voice_speech_runtime.dart';
 
 /// Applies a complete speech-recognition hypothesis to the text value captured
@@ -205,6 +206,15 @@ class _VoiceDictationService {
       return const _VoiceDictationStartResult.failure(
         'La dictée locale est disponible uniquement dans '
         'l’application iPad, Mac ou la web app.',
+      );
+    }
+
+    // La dictée reconfigure le micro de l'iPad et coupait l'enregistrement
+    // de la visite. Pendant une visite, tout ce qui est dit est déjà capté.
+    if (!kIsWeb && VisitAssistantService.instance.isRecording) {
+      return const _VoiceDictationStartResult.failure(
+        'Dictée indisponible pendant l’enregistrement de la visite : '
+        'tout ce qui est dit est déjà enregistré.',
       );
     }
 
