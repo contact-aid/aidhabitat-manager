@@ -13,6 +13,7 @@ import '../../components/confirmation_dialog.dart';
 import '../../components/form_widgets.dart';
 import '../../components/year_picker_field.dart';
 import '../../components/soft_transitions.dart';
+import '../../services/pending_saves.dart';
 import '../../services/app_error_log.dart';
 
 /// Accessibilité tab — refonte :
@@ -358,6 +359,7 @@ class _AccessibilityTabState extends State<AccessibilityTab>
   @override
   void initState() {
     super.initState();
+    PendingSaves.register(this, _flushPendingSave);
     widget.controller?._attach(_flushPendingSave, _openLevelsAndAddLevel);
     // Honore la sous-section initiale demandée par le parent (utile
     // pour que « Remplir les champs » dans la popup de validation
@@ -403,6 +405,7 @@ class _AccessibilityTabState extends State<AccessibilityTab>
 
   @override
   void dispose() {
+    PendingSaves.unregister(this);
     widget.controller?._detach(_flushPendingSave);
     _saveTimer?.cancel();
     // A last edit may still be inside the debounce window. Keep draining it

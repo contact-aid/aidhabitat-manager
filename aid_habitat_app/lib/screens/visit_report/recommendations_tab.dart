@@ -14,6 +14,7 @@ import '../../components/confirmation_dialog.dart';
 import '../../components/dashed_border_painter.dart';
 import '../../components/form_widgets.dart';
 import '../../components/soft_transitions.dart';
+import '../../services/pending_saves.dart';
 import '../../services/server_clock.dart';
 import '../../services/visit_recommendations_publication.dart';
 
@@ -114,6 +115,7 @@ class _RecommendationsTabState extends State<RecommendationsTab>
   @override
   void initState() {
     super.initState();
+    PendingSaves.register(this, _flushPendingSave);
     widget.controller?._attach(_flushPendingSave);
     // The server may answer a publication with a list merged with another
     // device's edits: reload so the screen never keeps the list it sent.
@@ -141,6 +143,7 @@ class _RecommendationsTabState extends State<RecommendationsTab>
 
   @override
   void dispose() {
+    PendingSaves.unregister(this);
     widget.controller?._detach(_flushPendingSave);
     _mergeSubscription?.cancel();
     _saveDebounce?.cancel();
