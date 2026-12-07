@@ -15,6 +15,8 @@ import '../services/document_content_url.dart';
 import '../services/pdf_ink_service.dart';
 import '../services/media_cache_service.dart';
 import 'brand_colors.dart';
+import '../services/byte_lru_cache.dart';
+import 'thumbnail_image.dart';
 
 export '../services/document_content_url.dart' show documentPreviewUrl;
 
@@ -66,13 +68,17 @@ class _DocThumbnailState extends State<DocThumbnail> {
   /// chaque rebuild (c'est cette ré-décoding qui faisait clignoter les
   /// vignettes : Flutter voyait un nouvel `Uint8List` à chaque frame et
   /// rechargeait le décodeur d'image).
-  static final Map<String, Uint8List> _bytesCache = {};
+  static final ByteLruCache _bytesCache = ByteLruCache(
+    maxBytes: 32 * 1024 * 1024,
+  );
 
   /// Cache partagé des aplats d'annotation (PNG bytes décodés) keyed
   /// par version visuelle. Invalidé quand `doc.annotationsJson` change (cf.
   /// `didUpdateWidget`) pour que la vignette reflète immédiatement la
   /// dernière save.
-  static final Map<String, Uint8List> _annotationOverlayCache = {};
+  static final ByteLruCache _annotationOverlayCache = ByteLruCache(
+    maxBytes: 16 * 1024 * 1024,
+  );
   static final Map<String, String> _annotationCacheJsonKey = {};
 
   /// Retourne les bytes PNG de l'aplat « page 1 + traits ergo » si
@@ -155,9 +161,9 @@ class _DocThumbnailState extends State<DocThumbnail> {
       // perdait haut+bas. contain = lettrebox éventuel mais image
       // entière visible → l'ergo reconnaît son contenu d'un coup d'œil.
       if (_bytes != null) {
-        return Image.memory(
-          _bytes!,
+        return ThumbnailImage(
           key: ValueKey('image-data:$visualKey'),
+          image: MemoryImage(_bytes!),
           fit: BoxFit.contain,
           gaplessPlayback: true, // évite le flash blanc au rebuild
           errorBuilder: _fallback,
@@ -166,9 +172,9 @@ class _DocThumbnailState extends State<DocThumbnail> {
       if (!kIsWeb && doc.localPath != null && doc.localPath!.isNotEmpty) {
         final file = File(doc.localPath!);
         if (file.existsSync()) {
-          return Image.file(
-            file,
+          return ThumbnailImage(
             key: ValueKey('image-file:$visualKey'),
+            image: FileImage(file),
             fit: BoxFit.contain,
             gaplessPlayback: true,
             errorBuilder: _fallback,
@@ -182,6 +188,7 @@ class _DocThumbnailState extends State<DocThumbnail> {
           cacheKey: visualKey,
           fit: BoxFit.contain,
           fallback: _iconPlaceholder(doc.type),
+          decodeAtDisplaySize: true,
         );
       }
     }
@@ -335,7 +342,9 @@ class PdfThumbnail extends StatefulWidget {
 }
 
 class _PdfThumbnailState extends State<PdfThumbnail> {
-  static final Map<String, Uint8List> _cache = {};
+  static final ByteLruCache _cache = ByteLruCache(
+    maxBytes: 16 * 1024 * 1024,
+  );
 
   Uint8List? _bytes;
   bool _failed = false;
@@ -499,7 +508,9 @@ class _PdfThumbnailFromBytesState extends State<PdfThumbnailFromBytes> {
   /// Cache mémoire partagé entre toutes les instances : 1 PNG rendu
   /// par version visuelle. Évite de re-décoder le PDF à chaque rebuild de la
   /// grille (scroll, sélection multiple, refresh polling, …).
-  static final Map<String, Uint8List> _previewCache = {};
+  static final ByteLruCache _previewCache = ByteLruCache(
+    maxBytes: 16 * 1024 * 1024,
+  );
 
   /// Inflight Future par version visuelle — si plusieurs cards demandent le
   /// preview du même doc en même temps (scroll rapide, polling),
@@ -651,12 +662,17 @@ class RemoteImage extends StatefulWidget {
   final BoxFit fit;
   final Widget fallback;
 
+  /// Vignette : décode l'image à sa taille d'affichage. Laisser à false pour
+  /// une vue zoomable, qui a besoin de la pleine résolution.
+  final bool decodeAtDisplaySize;
+
   const RemoteImage({
     super.key,
     required this.url,
     required this.cacheKey,
     required this.fallback,
     this.fit = BoxFit.cover,
+    this.decodeAtDisplaySize = false,
   });
 
   @override
@@ -669,7 +685,9 @@ class _RemoteImageState extends State<RemoteImage> {
   bool _failed = false;
 
   // Cache en mémoire pour éviter de refetch à chaque rebuild de card.
-  static final Map<String, Uint8List> _memCache = {};
+  static final ByteLruCache _memCache = ByteLruCache(
+    maxBytes: 32 * 1024 * 1024,
+  );
 
   @override
   void initState() {
@@ -779,6 +797,15 @@ class _RemoteImageState extends State<RemoteImage> {
   Widget build(BuildContext context) {
     if (_failed) return widget.fallback;
     if (_file != null) {
+      if (widget.decodeAtDisplaySize) {
+        return ThumbnailImage(
+          key: ValueKey('remote-file:${widget.cacheKey}'),
+          image: FileImage(_file!),
+          fit: widget.fit,
+          gaplessPlayback: false,
+          errorBuilder: (_, _, _) => widget.fallback,
+        );
+      }
       return Image.file(
         _file!,
         key: ValueKey('remote-file:${widget.cacheKey}'),
@@ -787,6 +814,15 @@ class _RemoteImageState extends State<RemoteImage> {
       );
     }
     if (_bytes != null) {
+      if (widget.decodeAtDisplaySize) {
+        return ThumbnailImage(
+          key: ValueKey('remote-bytes:${widget.cacheKey}'),
+          image: MemoryImage(_bytes!),
+          fit: widget.fit,
+          gaplessPlayback: false,
+          errorBuilder: (_, _, _) => widget.fallback,
+        );
+      }
       return Image.memory(
         _bytes!,
         key: ValueKey('remote-bytes:${widget.cacheKey}'),

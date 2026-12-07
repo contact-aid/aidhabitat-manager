@@ -25,6 +25,7 @@ import 'confirmation_dialog.dart';
 import 'notes_canvas_painters.dart';
 import 'soft_transitions.dart';
 import 'voice_dictation_button.dart';
+import '../services/pending_saves.dart';
 
 // Re-export des enums déplacés dans `notes_canvas_painters.dart` pour
 // préserver l'API publique consommée par `note_window_screen`,
@@ -667,6 +668,12 @@ class _NotesWidgetState extends State<NotesWidget> {
   void initState() {
     super.initState();
     VisitReportEdits.register(this, () => widget.patientId, _flushForReport);
+    PendingSaves.register(this, () async {
+      if (!widget.autoSaveToService) return;
+      if (!(_autoSaveDebounce?.isActive ?? false)) return;
+      _autoSaveDebounce?.cancel();
+      await _autoSavePersist();
+    });
     _currentPage = widget.currentPage;
     _totalPages = math.max(1, widget.totalPages);
     _textController = TextEditingController(text: widget.initialText);
@@ -932,6 +939,7 @@ class _NotesWidgetState extends State<NotesWidget> {
   @override
   void dispose() {
     VisitReportEdits.unregister(this);
+    PendingSaves.unregister(this);
     final shouldFlushDirtyDraft =
         _isDirty && !_isSaving && widget.autoSaveToService;
     final disposePatientId = widget.patientId;

@@ -24,6 +24,8 @@ import '../../services/media_cache_service.dart';
 import '../../services/sync_engine.dart';
 import '../../services/web_file_picker.dart';
 import 'drive_photo_picker.dart';
+import '../../services/byte_lru_cache.dart';
+import '../../components/thumbnail_image.dart';
 
 /// Onglet « Photos » du relevé de visite — alimente la page 8 du
 /// rapport PDF (« Photos du logement »).
@@ -1826,9 +1828,10 @@ class _PhotoTile extends StatelessWidget {
 /// et `PhotoFullscreenDialog` — clé = `doc.id`. Une fois que les
 /// bytes ont été décodés (base64) ou téléchargés (URL), toutes les
 /// vignettes du même doc s'affichent en O(1) depuis cette map. Le
-/// cache vit pour la durée du process — survit aux changements
-/// d'onglet, scrolls, rebuilds réorderables.
-final Map<String, Uint8List> _photoBytesCache = {};
+/// cache survit aux changements d'onglet, scrolls, rebuilds réorderables,
+/// mais il est plafonné à 48 Mo : au-delà, les photos les moins récemment
+/// vues sont relues depuis le disque ou le cache média.
+final ByteLruCache _photoBytesCache = ByteLruCache(maxBytes: 48 * 1024 * 1024);
 
 /// Inflight de-dup : si plusieurs widgets demandent les mêmes bytes
 /// en parallèle (mounting de plusieurs tiles simultané), une seule
@@ -2060,8 +2063,8 @@ class _PhotoThumbnailState extends State<_PhotoThumbnail> {
   @override
   Widget build(BuildContext context) {
     if (_bytes != null) {
-      return Image.memory(
-        _bytes!,
+      return ThumbnailImage(
+        image: MemoryImage(_bytes!),
         fit: BoxFit.cover,
         gaplessPlayback: true,
         errorBuilder: (_, _, _) => _placeholder(),

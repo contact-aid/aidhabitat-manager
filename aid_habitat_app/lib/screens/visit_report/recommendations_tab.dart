@@ -14,6 +14,7 @@ import '../../components/confirmation_dialog.dart';
 import '../../components/dashed_border_painter.dart';
 import '../../components/form_widgets.dart';
 import '../../components/soft_transitions.dart';
+import '../../services/pending_saves.dart';
 
 @visibleForTesting
 int recommendationGridColumns(double width, {required bool isWeb}) {
@@ -111,6 +112,7 @@ class _RecommendationsTabState extends State<RecommendationsTab>
   @override
   void initState() {
     super.initState();
+    PendingSaves.register(this, _flushPendingSave);
     widget.controller?._attach(_flushPendingSave);
     _load();
     // Refactor 2026-05-12 : suppression du polling 2 s. Recommandations
@@ -133,6 +135,7 @@ class _RecommendationsTabState extends State<RecommendationsTab>
 
   @override
   void dispose() {
+    PendingSaves.unregister(this);
     widget.controller?._detach(_flushPendingSave);
     _saveDebounce?.cancel();
     // Reuse the serial drain. A direct save here can race with an older

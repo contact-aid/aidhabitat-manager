@@ -18,6 +18,7 @@ import '../services/data_service.dart';
 import '../services/pencil_interaction_service.dart';
 import 'confirmation_dialog.dart';
 import 'plan_viewport.dart';
+import '../services/pending_saves.dart';
 
 // ---------------------------------------------------------------------------
 // Grid constants — 1 cell = 20cm in real world, major line every 5 cells
@@ -536,6 +537,7 @@ class _PlanCanvasState extends State<PlanCanvas> {
   @override
   void initState() {
     super.initState();
+    PendingSaves.register(this, _flushPendingSave);
     widget.controller?._state = this;
     _viewportController.addListener(_rememberViewport);
     _loadStrokes();
@@ -587,6 +589,7 @@ class _PlanCanvasState extends State<PlanCanvas> {
 
   @override
   void dispose() {
+    PendingSaves.unregister(this);
     if (widget.controller?._state == this) {
       widget.controller?._state = null;
     }
