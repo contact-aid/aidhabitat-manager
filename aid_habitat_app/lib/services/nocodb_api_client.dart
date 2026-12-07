@@ -1266,7 +1266,9 @@ class NocodbApiClient {
           responseReceivedAt: responseReceivedAt,
         );
       }
-    } catch (_) {}
+    } catch (error, stack) {
+      logSwallowedError('nocodb_api_client.serverClockSample', error, stack);
+    }
     if (response.statusCode == 409 || response.statusCode == 428) {
       Map<String, dynamic>? remoteData;
       try {
