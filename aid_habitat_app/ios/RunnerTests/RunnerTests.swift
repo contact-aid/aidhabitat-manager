@@ -45,7 +45,7 @@ class RunnerTests: XCTestCase {
     host.viewDidLayoutSubviews()
     await settle()
     XCTAssertEqual(creations, 1)
-    XCTAssertEqual(host.supportedInterfaceOrientations, .portrait)
+    XCTAssertEqual(host.supportedInterfaceOrientations, .all)
     XCTAssertFalse(host.prefersInterfaceOrientationLocked)
   }
 
@@ -57,14 +57,14 @@ class RunnerTests: XCTestCase {
     XCTAssertTrue(host.presentedViewController === camera)
   }
 
-  func testRefusedOrUnfinishedRotationDoesNotWaitForever() async {
+  func testLandscapeHoldOpensCameraWithoutForcingPortrait() async {
     var creations = 0
     let camera = UIViewController()
     let host = PortraitDocumentScannerController(makeScanner: {
       creations += 1
       return camera
     }, cancel: {})
-    // Keep the host in a wide window to exercise the bounded adaptive path.
+    // iPad held flat: the camera opens in landscape instead of waiting for portrait.
     window.frame = CGRect(x: 0, y: 0, width: 1194, height: 834)
     window.rootViewController = host
     host.view.frame = window.bounds
@@ -80,7 +80,7 @@ class RunnerTests: XCTestCase {
     plugin.requestSceneOrientation = { _, mask in requestedOrientation = mask }
     plugin.showPortraitCapture(from: window.rootViewController!) { UIViewController() }
     await settle(3)
-    XCTAssertEqual(DocumentScannerPlugin.scannerOrientationMask, .portrait)
+    XCTAssertEqual(DocumentScannerPlugin.scannerOrientationMask, .all)
     XCTAssertNotNil(window.rootViewController!.presentedViewController)
     var completions = 0
     plugin.finish { completions += 1 }
