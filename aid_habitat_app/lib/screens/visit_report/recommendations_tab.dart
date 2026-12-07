@@ -14,6 +14,8 @@ import '../../components/confirmation_dialog.dart';
 import '../../components/dashed_border_painter.dart';
 import '../../components/form_widgets.dart';
 import '../../components/soft_transitions.dart';
+import '../../services/server_clock.dart';
+import '../../services/visit_recommendations_publication.dart';
 
 @visibleForTesting
 int recommendationGridColumns(double width, {required bool isWeb}) {
@@ -90,6 +92,7 @@ class _RecommendationsTabState extends State<RecommendationsTab>
   int _saveGeneration = 0;
   int _loadGeneration = 0;
   Future<void>? _saveInFlight;
+  StreamSubscription<String>? _mergeSubscription;
   late final WikiRepository _wikiRepo =
       widget.wikiRepository ?? WikiRepository();
   String? _activeRecommendationDragId;
@@ -112,6 +115,11 @@ class _RecommendationsTabState extends State<RecommendationsTab>
   void initState() {
     super.initState();
     widget.controller?._attach(_flushPendingSave);
+    // The server may answer a publication with a list merged with another
+    // device's edits: reload so the screen never keeps the list it sent.
+    _mergeSubscription = VisitRecommendationsMergeTracker.instance.changes
+        .where((dossierId) => dossierId == widget.dossier.id)
+        .listen((_) => _load());
     _load();
     // Refactor 2026-05-12 : suppression du polling 2 s. Recommandations
     // chargées au mount. Modifs distantes visibles au prochain
@@ -134,6 +142,7 @@ class _RecommendationsTabState extends State<RecommendationsTab>
   @override
   void dispose() {
     widget.controller?._detach(_flushPendingSave);
+    _mergeSubscription?.cancel();
     _saveDebounce?.cancel();
     // Reuse the serial drain. A direct save here can race with an older
     // in-flight write and leave the older recommendation list in SQLite.
@@ -158,6 +167,8 @@ class _RecommendationsTabState extends State<RecommendationsTab>
     final localItems = await widget.repository.fetchVisitRecommendations(
       widget.dossier.id,
     );
+    // The list read here already contains any merged answer.
+    VisitRecommendationsMergeTracker.instance.clear(widget.dossier.id);
     final localWiki = await _wikiRepo.fetchAllItems().catchError((_) {
       return <WikiItem>[];
     });
@@ -231,6 +242,8 @@ class _RecommendationsTabState extends State<RecommendationsTab>
     _loadGeneration += 1;
   }
 
+  final Set<String> _removedIds = <String>{};
+
   Future<void> _save() {
     final inFlight = _saveInFlight;
     if (inFlight != null) return inFlight;
@@ -246,14 +259,19 @@ class _RecommendationsTabState extends State<RecommendationsTab>
     try {
       while (_hasPendingSave) {
         final generation = _saveGeneration;
+        final removedIds = Set<String>.of(_removedIds);
         await widget.repository.saveVisitRecommendations(
           widget.dossier.id,
           _items,
+          removedIds: removedIds,
         );
+        _removedIds.removeAll(removedIds);
         if (_saveGeneration == generation) {
           _hasPendingSave = false;
         }
       }
+      // Lecture de confort : un échec ne doit pas faire échouer l'enregistrement.
+      await _adoptConfirmedWikiIds().catchError((_) {});
     } catch (_) {
       failed = true;
       rethrow;
@@ -261,8 +279,48 @@ class _RecommendationsTabState extends State<RecommendationsTab>
       _saveInFlight = null;
       if (!failed && _hasPendingSave) {
         unawaited(_save());
+      } else if (mounted &&
+          VisitRecommendationsMergeTracker.instance.hasPending(
+            widget.dossier.id,
+          )) {
+        // A reload asked after a server merge was cancelled by an edit made
+        // meanwhile: without it the screen keeps a list the device no longer
+        // has, and what the server added never shows.
+        unawaited(_load());
       }
     }
+  }
+
+  /// Une fiche créée dans la Bibliothèque porte un identifiant provisoire
+  /// (`local_draft_*`) jusqu'à la réponse du serveur. L'enregistrement le
+  /// remplace en base par l'identifiant définitif ; on reporte ce changement
+  /// sur les cartes affichées, sans toucher au texte en cours de saisie.
+  Future<void> _adoptConfirmedWikiIds() async {
+    bool isProvisional(VisitRecommendationItem item) =>
+        item.wikiItemId.trim().toLowerCase().startsWith('local_draft_');
+    if (!_items.any(isProvisional)) return;
+    final generation = _saveGeneration;
+    final stored = await widget.repository.fetchVisitRecommendations(
+      widget.dossier.id,
+    );
+    if (!mounted || generation != _saveGeneration) return;
+    final storedWikiIds = {
+      for (final item in stored) item.id: item.wikiItemId.trim(),
+    };
+    var changed = false;
+    final next = _items.map((item) {
+      if (!isProvisional(item)) return item;
+      final confirmed = storedWikiIds[item.id] ?? '';
+      if (confirmed.isEmpty ||
+          confirmed == item.wikiItemId.trim() ||
+          confirmed.toLowerCase().startsWith('local_draft_')) {
+        return item;
+      }
+      changed = true;
+      return item.copyWith(wikiItemId: confirmed);
+    }).toList();
+    if (!changed) return;
+    setState(() => _items = next);
   }
 
   Future<void> _flushPendingSave() async {
@@ -275,7 +333,7 @@ class _RecommendationsTabState extends State<RecommendationsTab>
   // ---------------------------------------------------------------------------
 
   Future<void> _addItem() async {
-    final now = DateTime.now().toIso8601String();
+    final now = ServerClock.instance.nowIso();
     final id = 'rec_${DateTime.now().millisecondsSinceEpoch}_${_items.length}';
     final draft = VisitRecommendationItem(
       id: id,
@@ -292,9 +350,7 @@ class _RecommendationsTabState extends State<RecommendationsTab>
 
   void _updateItem(int index, VisitRecommendationItem updated) {
     if (index < 0 || index >= _items.length) return;
-    final nextItem = updated.copyWith(
-      updatedAt: DateTime.now().toIso8601String(),
-    );
+    final nextItem = updated.copyWith(updatedAt: ServerClock.instance.nowIso());
     setState(() {
       final next = List<VisitRecommendationItem>.from(_items);
       next[index] = nextItem;
@@ -305,6 +361,9 @@ class _RecommendationsTabState extends State<RecommendationsTab>
 
   void _removeItem(int index) {
     if (index < 0 || index >= _items.length) return;
+    // Only a deletion made here, by hand, may remove the recommendation on
+    // the server: a list that merely lacks it never does.
+    _removedIds.add(_items[index].id);
     setState(() {
       _items = List.of(_items)..removeAt(index);
     });
@@ -425,7 +484,7 @@ class _RecommendationsTabState extends State<RecommendationsTab>
       // source vivante via wikiDescription. Les choix multi-description
       // restent une note dossier, car ils sont spécifiques à la visite.
       note: current.note.isNotEmpty ? current.note : prefillNote,
-      updatedAt: DateTime.now().toIso8601String(),
+      updatedAt: ServerClock.instance.nowIso(),
     );
   }
 
