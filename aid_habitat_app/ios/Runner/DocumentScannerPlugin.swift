@@ -4,9 +4,11 @@ import UIKit
 import VisionKit
 
 // Full-screen host for the native camera. The landscape Flutter workspace and
-// the portrait camera never meet directly:
-//  - opening: the host (portrait) fades in, UIKit rotates the screen with it,
-//    then VisionKit fades in on top once the layout is really portrait;
+// the camera never meet directly:
+//  - opening: the host fades in and accepts EVERY orientation, so the screen
+//    follows the way the iPad is actually held (turn it upright: the screen
+//    turns with it). Forcing portrait while the iPad is held flat made the
+//    camera image appear rotated by 90° (test of build 118, 07/12/2026);
 //  - closing: VisionKit fades out onto the host, the host turns back to the
 //    landscape the app came from while the scan is compressed, then fades out
 //    onto Flutter, already in landscape. No squeezed or sideways frame.
@@ -18,8 +20,6 @@ final class PortraitDocumentScannerController: UIViewController {
   private var scannerPresented = false
   private var presentationScheduled = false
   private var stopped = false
-  private var rotationDeadline: DispatchWorkItem?
-  private var allowAdaptiveCamera = false
 
   // Closing phase: the host itself turns back to the workspace orientation.
   private var returning = false
@@ -44,12 +44,10 @@ final class PortraitDocumentScannerController: UIViewController {
   required init?(coder: NSCoder) { fatalError("Use init(makeScanner:cancel:)") }
 
   override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
-    returning ? returnMask : .portrait
+    returning ? returnMask : .all
   }
-  override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .portrait }
   override var shouldAutorotate: Bool { true }
-  // Locking during this handoff can retain the old landscape camera geometry.
-  // Keep rotation available while the portrait modal and VisionKit settle.
+  // The camera follows the device: never lock the interface while it is open.
   override var prefersInterfaceOrientationLocked: Bool { false }
   override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
@@ -105,13 +103,11 @@ final class PortraitDocumentScannerController: UIViewController {
   @objc private func cancelScan() {
     guard !stopped, !scannerPresented else { return }
     stopped = true
-    rotationDeadline?.cancel()
     cancel()
   }
 
   override func viewDidDisappear(_ animated: Bool) {
     super.viewDidDisappear(animated)
-    rotationDeadline?.cancel()
     // Also invalidate a queued presentation when the host is dismissed.
     if !scannerPresented { stopped = true }
   }
@@ -119,22 +115,11 @@ final class PortraitDocumentScannerController: UIViewController {
   override func viewDidAppear(_ animated: Bool) {
     super.viewDidAppear(animated)
     didAppear = true
-    guard !stopped, !returning, !scannerPresented, let scene = view.window?.windowScene else { return }
-    // Rotation is a request, not a guarantee (windowed iPadOS can refuse it).
-    // Never leave the user waiting for scene metadata to match the view bounds.
-    let deadline = DispatchWorkItem { [weak self] in
-      self?.allowAdaptiveCamera = true
-      self?.presentScannerWhenReady()
-    }
-    rotationDeadline = deadline
-    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: deadline)
+    guard !stopped, !returning, !scannerPresented else { return }
+    // Let UIKit align the screen with the way the iPad is held right now
+    // (Flutter below is landscape-only), then open the camera.
     setNeedsUpdateOfSupportedInterfaceOrientations()
     setNeedsUpdateOfPrefersInterfaceOrientationLocked()
-    scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { [weak self] error in
-      NSLog("Rotation portrait du scanner refusée : %@", error as NSError)
-      self?.allowAdaptiveCamera = true
-      self?.presentScannerWhenReady()
-    }
     presentScannerWhenReady()
   }
 
@@ -167,16 +152,14 @@ final class PortraitDocumentScannerController: UIViewController {
       self.presentationScheduled = false
       guard !self.stopped, !self.returning, self.presentedViewController == nil, !self.isBeingDismissed,
         self.view.window != nil else { return }
-      // Geometry metadata may lag behind the actual portrait layout. Native
-      // modal presentation sizes VisionKit itself, including all its controls.
-      guard self.view.bounds.height > self.view.bounds.width || self.allowAdaptiveCamera else { return }
+      // Wait for a rotation in progress, so VisionKit starts with the final
+      // layout. Native modal presentation sizes VisionKit and its controls.
       if let transition = self.transitionCoordinator {
         transition.animate(alongsideTransition: nil) { [weak self] _ in
           self?.presentScannerWhenReady()
         }
         return
       }
-      self.rotationDeadline?.cancel()
       self.scannerPresented = true
       if let scene = self.view.window?.windowScene {
         NSLog("Scanner prêt : scène=%ld, vue=%.0fx%.0f, appareil=%ld", scene.effectiveGeometry.interfaceOrientation.rawValue,
@@ -199,7 +182,6 @@ final class PortraitDocumentScannerController: UIViewController {
     completion: @escaping () -> Void
   ) {
     stopped = true
-    rotationDeadline?.cancel()
     returning = true
     returnMask = mask
     returnWaiter = completion
@@ -259,7 +241,7 @@ class DocumentScannerPlugin: NSObject, FlutterPlugin, VNDocumentCameraViewContro
   }
   private weak var scannerScene: UIWindowScene?
   private var previousScannerOrientation: UIInterfaceOrientation?
-  // Keeps VisionKit in portrait while it is on top, whatever the device does.
+  // Lets VisionKit follow the device while it is on top (Flutter is landscape-only).
   private(set) static var scannerOrientationMask: UIInterfaceOrientationMask?
 
   init(channel: FlutterMethodChannel) {
@@ -350,9 +332,9 @@ class DocumentScannerPlugin: NSObject, FlutterPlugin, VNDocumentCameraViewContro
       previousScannerOrientation = .landscapeRight
     }
     let controller = PortraitDocumentScannerController(makeScanner: {
-      // Flutter is landscape-only: an app-wide portrait mask must only exist
-      // while a portrait screen is on top, or UIKit finds no common orientation.
-      Self.scannerOrientationMask = .portrait
+      // While the camera is on top, the app accepts every orientation so the
+      // camera image always matches the way the iPad is held.
+      Self.scannerOrientationMask = .all
       return makeCamera()
     }, cancel: { [weak self] in
       guard let self, let flutterResult = self.pendingResult else { return }
@@ -521,7 +503,7 @@ class DocumentScannerPlugin: NSObject, FlutterPlugin, VNDocumentCameraViewContro
     let previousOrientation = previousScannerOrientation
     scannerScene = nil
     previousScannerOrientation = nil
-    // Lift the app-wide portrait mask first: from now on the host alone
+    // Lift the app-wide camera mask first: from now on the host alone
     // decides, and it is about to ask for the workspace orientation.
     Self.scannerOrientationMask = nil
     let mask = Self.workspaceMask(for: previousOrientation)

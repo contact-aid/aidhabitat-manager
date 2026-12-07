@@ -39,8 +39,8 @@ class DocumentScannerService {
   bool get isNativeScannerSupported =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
 
-  /// Full-screen iOS photo capture for Documents, requesting portrait during
-  /// capture and restoring the iPad landscape workspace on completion.
+  /// Full-screen iOS photo capture for Documents. The camera follows the way
+  /// the iPad is held, and the landscape workspace is restored on completion.
   /// The returned local file follows the existing document import/sync path.
   Future<String?> capturePhoto() async {
     if (!isNativeScannerSupported) return null;
@@ -54,8 +54,9 @@ class DocumentScannerService {
     }
   }
 
-  /// Native VisionKit scan in portrait. The screen turns to portrait when the
-  /// scanner opens and back to landscape before Flutter shows again; pages are
+  /// Native VisionKit scan. The scanner follows the way the iPad is held (turn
+  /// it upright to scan in portrait) and the screen returns to landscape
+  /// before Flutter shows again; pages are
   /// compressed natively (about 200 dpi, JPEG) into a light, readable PDF.
   Future<ScannedDocumentResult?> scanToPdf() async {
     if (!isNativeScannerSupported) return null;
