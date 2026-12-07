@@ -25,6 +25,7 @@ import 'confirmation_dialog.dart';
 import 'notes_canvas_painters.dart';
 import 'soft_transitions.dart';
 import 'voice_dictation_button.dart';
+import '../services/app_error_log.dart';
 
 // Re-export des enums déplacés dans `notes_canvas_painters.dart` pour
 // préserver l'API publique consommée par `note_window_screen`,
@@ -1405,7 +1406,9 @@ class _NotesWidgetState extends State<NotesWidget> {
                 (widget.tabKey == 'Accessibilité-Notes' &&
                     data.containsKey('text') &&
                     data['deleted'] != true));
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('notes_widget._applyJson', error, stack);
+      }
     }
     if (json == null || json.isEmpty) {
       _pageStrokes[page] = <Stroke>[];

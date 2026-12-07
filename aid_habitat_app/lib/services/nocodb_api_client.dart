@@ -13,6 +13,7 @@ import '../models/types.dart';
 import 'app_config.dart';
 import 'document_repository.dart' show InlineDocumentBytes, InlineDocumentOrder;
 import 'note_repository.dart' show InlinePlanBytes;
+import 'app_error_log.dart';
 
 class NotePageReadException implements Exception {
   const NotePageReadException(this.statusCode);
@@ -191,7 +192,9 @@ String _noteDiagnosticSuffix(http.Response response) {
       requestId = body['requestId']?.toString();
       code = body['error']?.toString();
     }
-  } catch (_) {}
+  } catch (error, stack) {
+    logSwallowedError('nocodb_api_client._noteDiagnosticSuffix', error, stack);
+  }
   requestId ??= response.headers['x-request-id'];
   final safeRequest =
       requestId != null && RegExp(r'^[a-fA-F0-9-]{36}$').hasMatch(requestId);
@@ -635,7 +638,9 @@ class NocodbApiClient {
       try {
         final body = jsonDecode(response.body) as Map<String, dynamic>;
         remoteData = body;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.updateDossier', error, stack);
+      }
       throw ConflictException(
         'Conflit de modification sur le dossier $dossierId',
         remoteData: remoteData,
@@ -705,7 +710,9 @@ class NocodbApiClient {
       Map<String, dynamic>? remoteData;
       try {
         remoteData = jsonDecode(response.body) as Map<String, dynamic>;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.updateBeneficiary', error, stack);
+      }
       throw ConflictException(
         'Conflit de modification sur le bénéficiaire $patientId',
         remoteData: remoteData,
@@ -763,7 +770,9 @@ class NocodbApiClient {
       Map<String, dynamic>? remoteData;
       try {
         remoteData = jsonDecode(response.body) as Map<String, dynamic>;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.updateLogement', error, stack);
+      }
       throw ConflictException(
         'Conflit de modification sur le logement du bénéficiaire $beneficiaryId',
         remoteData: remoteData,
@@ -823,7 +832,9 @@ class NocodbApiClient {
       Map<String, dynamic>? remoteData;
       try {
         remoteData = (jsonDecode(response.body) as Map).cast<String, dynamic>();
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.updateContext', error, stack);
+      }
       throw ConflictException(
         'Le contexte de vie doit etre compare.',
         remoteData: remoteData,
@@ -897,7 +908,9 @@ class NocodbApiClient {
       Map<String, dynamic>? remoteData;
       try {
         remoteData = jsonDecode(response.body) as Map<String, dynamic>;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.updateMesures', error, stack);
+      }
       throw ConflictException(
         'Conflit mesures pour le dossier $dossierId',
         remoteData: remoteData,
@@ -948,7 +961,9 @@ class NocodbApiClient {
       Map<String, dynamic>? remoteData;
       try {
         remoteData = jsonDecode(response.body) as Map<String, dynamic>;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.updateObservations', error, stack);
+      }
       throw ConflictException(
         'Conflit observations pour le dossier $dossierId',
         remoteData: remoteData,
@@ -1124,7 +1139,9 @@ class NocodbApiClient {
       Map<String, dynamic>? remoteData;
       try {
         remoteData = jsonDecode(response.body) as Map<String, dynamic>;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.updateDiagnosticSanitaires', error, stack);
+      }
       throw ConflictException(
         'Conflit diagnostic sanitaires pour le dossier $dossierId',
         remoteData: remoteData,
@@ -1148,7 +1165,9 @@ class NocodbApiClient {
       final data = body is Map ? body['data'] : null;
       final value = data is Map ? data['updatedAt'] : null;
       if (value is String && _isChildTimestamp(value)) return value;
-    } catch (_) {}
+    } catch (error, stack) {
+      logSwallowedError('nocodb_api_client._childUpdatedAt', error, stack);
+    }
     if (guarded) {
       throw TransientRemoteException(
         'Child write unconfirmed: missing valid updatedAt in acknowledgement',
@@ -1204,7 +1223,9 @@ class NocodbApiClient {
       Map<String, dynamic>? remoteData;
       try {
         remoteData = jsonDecode(response.body) as Map<String, dynamic>;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.updateVisitRecommendations', error, stack);
+      }
       throw ConflictException(
         'Conflit préconisations pour le dossier $dossierId',
         remoteData: remoteData,
@@ -1836,7 +1857,9 @@ class NocodbApiClient {
       Map<String, dynamic>? remoteData;
       try {
         remoteData = jsonDecode(response.body) as Map<String, dynamic>;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.upsertNotePage', error, stack);
+      }
       throw ConflictException(
         'Conflit de note pour $tabKey, page $pageNumber '
         '(${response.statusCode})${_noteDiagnosticSuffix(response)}',
@@ -1948,7 +1971,9 @@ class NocodbApiClient {
     if (statsHeader != null && statsHeader.isNotEmpty) {
       try {
         stats = jsonDecode(statsHeader) as Map<String, dynamic>;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.upsertNotePage', error, stack);
+      }
     }
     // Si le serveur a sauvegardé le PDF directement dans NocoDB
     // (header `X-Saved-Doc-Uuid`), on récupère son UUID. Permet à
