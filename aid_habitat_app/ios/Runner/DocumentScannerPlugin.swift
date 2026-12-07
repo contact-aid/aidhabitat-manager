@@ -3,8 +3,14 @@ import AVFoundation
 import UIKit
 import VisionKit
 
-// Rotate the full-screen scene first, then PRESENT VisionKit. Embedding its
-// view as a child bypasses the native camera's modal layout and can crop controls.
+// Full-screen host for the native camera. The landscape Flutter workspace and
+// the portrait camera never meet directly:
+//  - opening: the host (portrait) fades in, UIKit rotates the screen with it,
+//    then VisionKit fades in on top once the layout is really portrait;
+//  - closing: VisionKit fades out onto the host, the host turns back to the
+//    landscape the app came from while the scan is compressed, then fades out
+//    onto Flutter, already in landscape. No squeezed or sideways frame.
+// VisionKit must be PRESENTED (not embedded) or its controls can be cropped.
 final class PortraitDocumentScannerController: UIViewController {
   private let makeScanner: () -> UIViewController
   private let cancel: () -> Void
@@ -15,48 +21,83 @@ final class PortraitDocumentScannerController: UIViewController {
   private var rotationDeadline: DispatchWorkItem?
   private var allowAdaptiveCamera = false
 
+  // Closing phase: the host itself turns back to the workspace orientation.
+  private var returning = false
+  private var returnMask: UIInterfaceOrientationMask = .landscape
+  private var returnWaiter: (() -> Void)?
+  private var returnDeadline: DispatchWorkItem?
+
+  private let iconView = UIImageView()
+  private let messageLabel = UILabel()
+  private let spinner = UIActivityIndicatorView(style: .large)
+  private let cancelButton = UIButton(type: .system)
+
   init(makeScanner: @escaping () -> UIViewController, cancel: @escaping () -> Void) {
     self.makeScanner = makeScanner
     self.cancel = cancel
     super.init(nibName: nil, bundle: nil)
     modalPresentationStyle = .fullScreen
+    // A fade hides the hand-over between landscape and portrait layouts.
+    modalTransitionStyle = .crossDissolve
   }
 
   required init?(coder: NSCoder) { fatalError("Use init(makeScanner:cancel:)") }
 
-  override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .portrait }
+  override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+    returning ? returnMask : .portrait
+  }
   override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation { .portrait }
   override var shouldAutorotate: Bool { true }
   // Locking during this handoff can retain the old landscape camera geometry.
   // Keep rotation available while the portrait modal and VisionKit settle.
-  @available(iOS 26.0, *)
   override var prefersInterfaceOrientationLocked: Bool { false }
+  override var preferredStatusBarStyle: UIStatusBarStyle { .lightContent }
 
   override func viewDidLoad() {
     super.viewDidLoad()
-    view.backgroundColor = .systemBackground
-    let instructions = UILabel()
-    instructions.text = "Ouverture de l’appareil photo…"
-    instructions.numberOfLines = 0
-    instructions.textAlignment = .center
-    instructions.font = .preferredFont(forTextStyle: .title2)
-    instructions.adjustsFontForContentSizeCategory = true
-    instructions.translatesAutoresizingMaskIntoConstraints = false
-    view.addSubview(instructions)
+    // Same tone as the camera: the fade in and out stays soft.
+    view.backgroundColor = .black
 
-    let cancelButton = UIButton(type: .system)
+    iconView.image = UIImage(systemName: "doc.viewfinder")
+    iconView.tintColor = .white
+    iconView.contentMode = .scaleAspectFit
+    iconView.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 56, weight: .regular)
+    iconView.translatesAutoresizingMaskIntoConstraints = false
+
+    messageLabel.text = "Ouverture du scanner…"
+    messageLabel.textColor = .white
+    messageLabel.numberOfLines = 0
+    messageLabel.textAlignment = .center
+    messageLabel.font = .preferredFont(forTextStyle: .title2)
+    messageLabel.adjustsFontForContentSizeCategory = true
+    messageLabel.translatesAutoresizingMaskIntoConstraints = false
+
+    spinner.color = .white
+    spinner.hidesWhenStopped = true
+    spinner.translatesAutoresizingMaskIntoConstraints = false
+
+    let stack = UIStackView(arrangedSubviews: [iconView, messageLabel, spinner])
+    stack.axis = .vertical
+    stack.alignment = .center
+    stack.spacing = 20
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(stack)
+
     cancelButton.setTitle("Annuler", for: .normal)
+    cancelButton.tintColor = .white
     cancelButton.titleLabel?.font = .preferredFont(forTextStyle: .headline)
     cancelButton.addTarget(self, action: #selector(cancelScan), for: .touchUpInside)
     cancelButton.translatesAutoresizingMaskIntoConstraints = false
     view.addSubview(cancelButton)
+
+    let guide = view.safeAreaLayoutGuide
     NSLayoutConstraint.activate([
-      instructions.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
-      instructions.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerYAnchor),
-      instructions.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 24),
-      instructions.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24),
-      cancelButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-      cancelButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -24),
+      stack.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
+      stack.centerYAnchor.constraint(equalTo: guide.centerYAnchor),
+      stack.leadingAnchor.constraint(greaterThanOrEqualTo: guide.leadingAnchor, constant: 24),
+      stack.trailingAnchor.constraint(lessThanOrEqualTo: guide.trailingAnchor, constant: -24),
+      cancelButton.topAnchor.constraint(equalTo: guide.topAnchor, constant: 12),
+      cancelButton.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -24),
       cancelButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
     ])
   }
@@ -78,7 +119,7 @@ final class PortraitDocumentScannerController: UIViewController {
   override func viewDidAppear(_ animated: Bool) {
     super.viewDidAppear(animated)
     didAppear = true
-    guard !stopped, !scannerPresented, let scene = view.window?.windowScene else { return }
+    guard !stopped, !returning, !scannerPresented, let scene = view.window?.windowScene else { return }
     // Rotation is a request, not a guarantee (windowed iPadOS can refuse it).
     // Never leave the user waiting for scene metadata to match the view bounds.
     let deadline = DispatchWorkItem { [weak self] in
@@ -86,9 +127,9 @@ final class PortraitDocumentScannerController: UIViewController {
       self?.presentScannerWhenReady()
     }
     rotationDeadline = deadline
-    DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: deadline)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: deadline)
     setNeedsUpdateOfSupportedInterfaceOrientations()
-    if #available(iOS 26.0, *) { setNeedsUpdateOfPrefersInterfaceOrientationLocked() }
+    setNeedsUpdateOfPrefersInterfaceOrientationLocked()
     scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { [weak self] error in
       NSLog("Rotation portrait du scanner refusée : %@", error as NSError)
       self?.allowAdaptiveCamera = true
@@ -99,23 +140,32 @@ final class PortraitDocumentScannerController: UIViewController {
 
   override func viewDidLayoutSubviews() {
     super.viewDidLayoutSubviews()
-    presentScannerWhenReady()
+    if returning {
+      resolveReturnIfLandscape()
+    } else {
+      presentScannerWhenReady()
+    }
   }
 
   override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
     super.viewWillTransition(to: size, with: coordinator)
     coordinator.animate(alongsideTransition: nil) { [weak self] _ in
-      self?.presentScannerWhenReady()
+      guard let self else { return }
+      if self.returning {
+        self.resolveReturnIfLandscape()
+      } else {
+        self.presentScannerWhenReady()
+      }
     }
   }
 
   private func presentScannerWhenReady() {
-    guard didAppear, !stopped, !scannerPresented, !presentationScheduled else { return }
+    guard didAppear, !stopped, !returning, !scannerPresented, !presentationScheduled else { return }
     presentationScheduled = true
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
       self.presentationScheduled = false
-      guard !self.stopped, self.presentedViewController == nil, !self.isBeingDismissed,
+      guard !self.stopped, !self.returning, self.presentedViewController == nil, !self.isBeingDismissed,
         self.view.window != nil else { return }
       // Geometry metadata may lag behind the actual portrait layout. Native
       // modal presentation sizes VisionKit itself, including all its controls.
@@ -134,8 +184,62 @@ final class PortraitDocumentScannerController: UIViewController {
       }
       let scanner = self.makeScanner()
       scanner.modalPresentationStyle = .fullScreen
+      scanner.modalTransitionStyle = .crossDissolve
       self.present(scanner, animated: true)
     }
+  }
+
+  /// Closes the camera onto this host, turns the host back to [mask] and calls
+  /// [completion] once the layout is landscape (or after a short deadline, if
+  /// iPadOS refuses the rotation). The caller then dismisses the host itself.
+  func returnToWorkspace(
+    mask: UIInterfaceOrientationMask,
+    message: String,
+    requestRotation: @escaping () -> Void,
+    completion: @escaping () -> Void
+  ) {
+    stopped = true
+    rotationDeadline?.cancel()
+    returning = true
+    returnMask = mask
+    returnWaiter = completion
+    if isViewLoaded {
+      iconView.isHidden = true
+      cancelButton.isHidden = true
+      messageLabel.text = message
+      spinner.startAnimating()
+    }
+    let deadline = DispatchWorkItem { [weak self] in self?.resolveReturn() }
+    returnDeadline = deadline
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: deadline)
+
+    let rotate = { [weak self] in
+      guard let self else { return }
+      self.setNeedsUpdateOfSupportedInterfaceOrientations()
+      self.setNeedsUpdateOfPrefersInterfaceOrientationLocked()
+      requestRotation()
+      self.resolveReturnIfLandscape()
+    }
+    if presentedViewController != nil {
+      dismiss(animated: true, completion: rotate)
+    } else {
+      rotate()
+    }
+  }
+
+  private func resolveReturnIfLandscape() {
+    guard returning, returnWaiter != nil, presentedViewController == nil,
+      transitionCoordinator == nil, view.window != nil,
+      view.bounds.width > view.bounds.height else { return }
+    resolveReturn()
+  }
+
+  private func resolveReturn() {
+    returnDeadline?.cancel()
+    returnDeadline = nil
+    guard let waiter = returnWaiter else { return }
+    returnWaiter = nil
+    waiter()
   }
 }
 
@@ -340,6 +444,18 @@ class DocumentScannerPlugin: NSObject, FlutterPlugin, VNDocumentCameraViewContro
       ))
       return
     }
+    let flutterResult = pendingResult
+    // Encoding runs off the main thread while the screen turns back.
+    finish(message: "Enregistrement de la photo…", preparing: { done in
+      DispatchQueue.global(qos: .userInitiated).async {
+        done(Self.writeUprightPhoto(image))
+      }
+    }) { value in
+      flutterResult?(value)
+    }
+  }
+
+  private static func writeUprightPhoto(_ image: UIImage) -> Any {
     do {
       // UIImage.draw applies the camera orientation before saving, so portrait
       // remains portrait even in viewers that ignore EXIF orientation metadata.
@@ -360,11 +476,9 @@ class DocumentScannerPlugin: NSObject, FlutterPlugin, VNDocumentCameraViewContro
       let url = FileManager.default.temporaryDirectory
         .appendingPathComponent("photo-\(UUID().uuidString).jpg")
       try data.write(to: url, options: [.atomic, .completeFileProtection])
-      completePhotoCapture(url.path)
+      return url.path
     } catch {
-      completePhotoCapture(FlutterError(
-        code: "photo_write_failed", message: error.localizedDescription, details: nil
-      ))
+      return FlutterError(code: "photo_write_failed", message: error.localizedDescription, details: nil)
     }
   }
 
@@ -385,7 +499,20 @@ class DocumentScannerPlugin: NSObject, FlutterPlugin, VNDocumentCameraViewContro
     return current
   }
 
+  /// Closes the capture without extra work (cancel, error, photo already saved).
   func finish(result: @escaping () -> Void) {
+    finish(message: "Retour à l’application…", preparing: { done in done(nil) }) { _ in result() }
+  }
+
+  /// Closes the capture in three soft steps: the camera fades out onto the
+  /// portrait host, the host turns back to the workspace orientation while
+  /// [work] runs (scan compression), then the host fades out onto Flutter,
+  /// which is already in landscape. [deliver] receives what [work] produced.
+  func finish(
+    message: String,
+    preparing work: @escaping (@escaping (Any?) -> Void) -> Void,
+    deliver: @escaping (Any?) -> Void
+  ) {
     guard !finishing else { return }
     finishing = true
     let controller = captureController
@@ -394,36 +521,65 @@ class DocumentScannerPlugin: NSObject, FlutterPlugin, VNDocumentCameraViewContro
     let previousOrientation = previousScannerOrientation
     scannerScene = nil
     previousScannerOrientation = nil
-    let presenter = controller?.presentingViewController
-    // Lift the mask BEFORE dismissing: the landscape-only Flutter view returns
-    // on top during the animation and must share an orientation with the app.
+    // Lift the app-wide portrait mask first: from now on the host alone
+    // decides, and it is about to ask for the workspace orientation.
     Self.scannerOrientationMask = nil
-    let complete = {
-      self.pendingResult = nil
-      self.finishing = false
-      if let scene, let previousOrientation {
-        presenter?.setNeedsUpdateOfSupportedInterfaceOrientations()
-        if #available(iOS 26.0, *) { presenter?.setNeedsUpdateOfPrefersInterfaceOrientationLocked() }
-        let mask: UIInterfaceOrientationMask
-        switch previousOrientation {
-        case .portrait: mask = .portrait
-        case .portraitUpsideDown: mask = .portraitUpsideDown
-        case .landscapeLeft: mask = .landscapeLeft
-        case .landscapeRight: mask = .landscapeRight
-        default: mask = .all
-        }
-        self.requestSceneOrientation(scene, mask)
+    let mask = Self.workspaceMask(for: previousOrientation)
+
+    var output: Any?
+    let group = DispatchGroup()
+    group.enter()
+    group.enter()
+    work { value in
+      DispatchQueue.main.async {
+        output = value
+        group.leave()
       }
-      result()
     }
-    if let presenter {
-      // Dismiss from BELOW the portrait host so UIKit removes both the host
-      // and its presented VisionKit camera, rather than only the camera.
-      presenter.dismiss(animated: true, completion: complete)
-    } else if let controller {
-      controller.dismiss(animated: true, completion: complete)
+    let requestRotation = { [weak self] in
+      guard let self, let scene else { return }
+      self.requestSceneOrientation(scene, mask)
+    }
+    if let host = controller as? PortraitDocumentScannerController, host.presentingViewController != nil {
+      host.returnToWorkspace(mask: mask, message: message, requestRotation: requestRotation) {
+        group.leave()
+      }
     } else {
-      complete()
+      requestRotation()
+      group.leave()
+    }
+
+    group.notify(queue: .main) {
+      let presenter = controller?.presentingViewController
+      let complete = {
+        self.pendingResult = nil
+        self.finishing = false
+        presenter?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        presenter?.setNeedsUpdateOfPrefersInterfaceOrientationLocked()
+        // Second request, from Flutter itself: harmless when already landscape,
+        // and recovers the workspace if iPadOS ignored the host's request.
+        requestRotation()
+        deliver(output)
+      }
+      if let presenter {
+        // Dismiss from BELOW the host so UIKit removes the host and anything
+        // it still presents, rather than only the top controller.
+        presenter.dismiss(animated: true, completion: complete)
+      } else if let controller {
+        controller.dismiss(animated: true, completion: complete)
+      } else {
+        complete()
+      }
+    }
+  }
+
+  private static func workspaceMask(for orientation: UIInterfaceOrientation?) -> UIInterfaceOrientationMask {
+    switch orientation {
+    case .landscapeLeft: return .landscapeLeft
+    case .landscapeRight: return .landscapeRight
+    case .portrait: return .portrait
+    case .portraitUpsideDown: return .portraitUpsideDown
+    default: return .landscape
     }
   }
 
@@ -461,65 +617,121 @@ class DocumentScannerPlugin: NSObject, FlutterPlugin, VNDocumentCameraViewContro
     didFinishWith scan: VNDocumentCameraScan
   ) {
     let flutterResult = pendingResult
-
-    finish {
-      guard scan.pageCount > 0 else {
-        flutterResult?(
-          FlutterError(
-            code: "empty_scan",
-            message: "Aucune page détectée.",
-            details: nil
-          )
-        )
-        return
+    guard scan.pageCount > 0 else {
+      finish {
+        flutterResult?(FlutterError(code: "empty_scan", message: "Aucune page détectée.", details: nil))
       }
-
-      do {
-        let output = try self.writeScanAsPdf(scan)
-        flutterResult?(
-          [
-            "path": output.path,
-            "fileName": output.lastPathComponent,
+      return
+    }
+    let pageCount = scan.pageCount
+    // Compression runs off the main thread while the screen turns back to
+    // landscape: the user sees one short "saving" step, not a frozen app.
+    finish(message: "Compression du document…", preparing: { done in
+      DispatchQueue.global(qos: .userInitiated).async {
+        do {
+          let url = try ScanPdfCompressor.write(
+            pageCount: pageCount,
+            page: { scan.imageOfPage(at: $0) }
+          )
+          done([
+            "path": url.path,
+            "fileName": url.lastPathComponent,
             "mimeType": "application/pdf",
-            "pageCount": scan.pageCount,
-          ]
-        )
-      } catch {
-        flutterResult?(
-          FlutterError(
-            code: "pdf_write_failed",
-            message: error.localizedDescription,
-            details: nil
-          )
-        )
+            "pageCount": pageCount,
+          ])
+        } catch {
+          done(FlutterError(code: "pdf_write_failed", message: error.localizedDescription, details: nil))
+        }
       }
+    }) { value in
+      flutterResult?(value)
     }
   }
+}
 
-  private func writeScanAsPdf(_ scan: VNDocumentCameraScan) throws -> URL {
+/// Turns VisionKit pages (full camera resolution, several MB each) into a light
+/// PDF that stays readable: each page is reduced to about 200 dpi on A4 and
+/// stored as JPEG. The JPEG data is embedded as is in the PDF (no re-encoding),
+/// and pages get a real paper size so viewers open them at a normal zoom.
+enum ScanPdfCompressor {
+  /// Longest side of a page, in pixels. 2200 px ≈ 190 dpi on an A4 page:
+  /// small print, signatures and stamps stay sharp.
+  static let maxPixelSide: CGFloat = 2200
+  /// JPEG quality. 0.6 keeps text edges clean and removes most of the weight.
+  static let jpegQuality: CGFloat = 0.6
+  /// A4 short side in PDF points (1/72 inch).
+  static let a4ShortSidePoints: CGFloat = 595
+
+  static func write(pageCount: Int, page: (Int) -> UIImage) throws -> URL {
     let timestamp = Int(Date().timeIntervalSince1970)
-    let fileName = "scan_document_\(timestamp).pdf"
-    let url = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
-
+    let url = FileManager.default.temporaryDirectory
+      .appendingPathComponent("scan_document_\(timestamp).pdf")
     if FileManager.default.fileExists(atPath: url.path) {
       try FileManager.default.removeItem(at: url)
     }
-
-    let firstImage = scan.imageOfPage(at: 0)
-    let firstBounds = CGRect(origin: .zero, size: firstImage.size)
-    let renderer = UIGraphicsPDFRenderer(bounds: firstBounds)
-
+    let renderer = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 595, height: 842))
+    var failure: Error?
     try renderer.writePDF(to: url) { context in
-      for index in 0 ..< scan.pageCount {
+      for index in 0 ..< pageCount {
         autoreleasepool {
-          let image = scan.imageOfPage(at: index)
-          let bounds = CGRect(origin: .zero, size: image.size)
-          context.beginPage(withBounds: bounds, pageInfo: [:])
-          image.draw(in: bounds)
+          guard failure == nil else { return }
+          do {
+            let jpeg = try compressedJpeg(page(index))
+            guard let provider = CGDataProvider(data: jpeg as CFData),
+              let cgImage = CGImage(
+                jpegDataProviderSource: provider, decode: nil,
+                shouldInterpolate: true, intent: .defaultIntent
+              ) else {
+              throw scanError("Page \(index + 1) illisible après compression.")
+            }
+            let pixels = CGSize(width: cgImage.width, height: cgImage.height)
+            let bounds = CGRect(origin: .zero, size: pageSize(forPixels: pixels))
+            context.beginPage(withBounds: bounds, pageInfo: [:])
+            // A JPEG-backed CGImage is passed through to the PDF untouched.
+            UIImage(cgImage: cgImage).draw(in: bounds)
+          } catch {
+            failure = error
+          }
         }
       }
     }
-
+    if let failure { throw failure }
+    let bytes = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue ?? 0
+    NSLog("Scan compressé : %ld page(s), %ld Ko", pageCount, bytes / 1024)
     return url
+  }
+
+  /// Downscales (never upscales) and encodes as JPEG, with the camera
+  /// orientation baked in so every viewer shows the page upright.
+  static func compressedJpeg(_ image: UIImage) throws -> Data {
+    let size = image.size
+    guard size.width > 0, size.height > 0 else { throw scanError("Page vide.") }
+    let ratio = min(1, maxPixelSide / max(size.width * image.scale, size.height * image.scale))
+    let target = CGSize(
+      width: (size.width * image.scale * ratio).rounded(),
+      height: (size.height * image.scale * ratio).rounded()
+    )
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.opaque = true
+    let resized = UIGraphicsImageRenderer(size: target, format: format).image { _ in
+      image.draw(in: CGRect(origin: .zero, size: target))
+    }
+    guard let data = resized.jpegData(compressionQuality: jpegQuality) else {
+      throw scanError("Impossible de compresser la page.")
+    }
+    return data
+  }
+
+  /// Page size in points: the short side is A4 (21 cm), the long side follows
+  /// the scanned sheet's proportions (receipts, letters, landscape forms…).
+  static func pageSize(forPixels pixels: CGSize) -> CGSize {
+    let shortSide = max(1, min(pixels.width, pixels.height))
+    let scale = a4ShortSidePoints / shortSide
+    return CGSize(width: (pixels.width * scale).rounded(), height: (pixels.height * scale).rounded())
+  }
+
+  private static func scanError(_ message: String) -> NSError {
+    NSError(domain: "DocumentScan", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
   }
 }
