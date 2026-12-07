@@ -56,6 +56,7 @@ class VisitAssistantService extends ChangeNotifier with WidgetsBindingObserver {
   String? get recordingDossierId => _recording?['dossierId'] as String?;
   bool get isRecording => _recording != null;
   bool get isStarting => _starting;
+  bool get isPaused => _recording != null && _audioMeter.paused;
 
   void initialize() {
     if (!VisitAssistantConfig.enabled || _syncTimer != null) return;
@@ -161,7 +162,8 @@ class VisitAssistantService extends ChangeNotifier with WidgetsBindingObserver {
         error = null;
       }
       if (!_audioMeter.active) {
-        await stop(interrupted: _audioMeter.interrupted);
+        // Arrêt décidé par l'iPad, pas par l'ergo : on garde toujours l'audio.
+        await stop(interrupted: true);
       }
       notifyListeners();
     } catch (_) {
@@ -172,19 +174,45 @@ class VisitAssistantService extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<void> stop({bool interrupted = false}) async {
+  /// Termine la visite. Renvoie `true` si l'enregistrement, arrêté
+  /// volontairement avant 2 min, a été écarté (ni envoyé ni conservé).
+  Future<bool> stop({bool interrupted = false}) async {
     final job = _recording;
-    if (job == null) return;
+    if (job == null) return false;
     _meterTimer?.cancel();
     final state = await _channel.invokeMapMethod<String, dynamic>('stop') ?? {};
-    job['segments'] = state['segments'] ?? [];
+    final segments = state['segments'] as List? ?? [];
+    final seconds = segments.fold<double>(
+      0,
+      (sum, s) => sum + ((s as Map)['duration'] as num? ?? 0).toDouble(),
+    );
+    job['segments'] = segments;
     job['interrupted'] = interrupted;
-    job['status'] = (job['segments'] as List).isEmpty ? 'empty' : 'pending';
+    job['durationSeconds'] = seconds;
+    var discarded = false;
+    if (segments.isEmpty) {
+      job['status'] = 'empty';
+    } else if (isTooShortVisitRecording(
+      seconds: seconds,
+      interrupted: interrupted,
+    )) {
+      job['status'] = 'too_short';
+      job['segments'] = [];
+      discarded = true;
+      try {
+        await _channel.invokeMethod('discard', {'id': job['id']});
+      } catch (_) {
+        // Le fichier reste sur l'iPad ; il ne sera de toute façon pas envoyé.
+      }
+    } else {
+      job['status'] = 'pending';
+    }
     await _store.save(job);
     _recording = null;
     level = 0;
     notifyListeners();
     unawaited(pump());
+    return discarded;
   }
 
   Future<Map<String, dynamic>> _request(

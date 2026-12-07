@@ -50,4 +50,40 @@ void main() {
     );
     expect(meter.levels.last, 0.5);
   });
+  test('a paused microphone keeps the visit running', () {
+    final meter = VisitAudioMeter();
+    meter.update({
+      'active': true,
+      'paused': true,
+      'interrupted': true,
+      'level': 0,
+      'duration': 300,
+    });
+    expect(meter.active, isTrue);
+    expect(meter.paused, isTrue);
+    meter.update({
+      'active': true,
+      'paused': false,
+      'level': 0.1,
+      'duration': 301,
+    });
+    expect(meter.paused, isFalse);
+    meter.update({'active': true, 'paused': true, 'level': 0, 'duration': 302});
+    meter.reset();
+    expect(meter.paused, isFalse);
+  });
+  test('only a deliberate stop under 2 minutes discards the recording', () {
+    expect(isTooShortVisitRecording(seconds: 30, interrupted: false), isTrue);
+    expect(
+      isTooShortVisitRecording(seconds: 119.9, interrupted: false),
+      isTrue,
+    );
+    expect(isTooShortVisitRecording(seconds: 120, interrupted: false), isFalse);
+    expect(
+      isTooShortVisitRecording(seconds: 5400, interrupted: false),
+      isFalse,
+    );
+    // A capture cut by the iPad may be one piece of a longer visit.
+    expect(isTooShortVisitRecording(seconds: 60, interrupted: true), isFalse);
+  });
 }

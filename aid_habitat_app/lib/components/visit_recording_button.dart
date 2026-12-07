@@ -33,13 +33,15 @@ class VisitRecordingButton extends StatelessWidget {
           'complete' => 'Rédaction terminée',
           'recovery_required' => 'Audio à récupérer',
           'failed' => 'Échec du traitement, à reprendre',
+          'too_short' => 'Moins de 2 min, non conservé',
           _ => '',
         };
         final failed = phase == 'failed';
         final pending =
             latest != null &&
             latest['status'] != 'complete' &&
-            latest['status'] != 'empty';
+            latest['status'] != 'empty' &&
+            latest['status'] != 'too_short';
         final label = recording
             ? 'Arrêter l’enregistrement'
             : elsewhere
@@ -103,6 +105,17 @@ class VisitRecordingButton extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(width: 6),
+                  if (service.isPaused)
+                    const Padding(
+                      padding: EdgeInsets.only(right: 6),
+                      child: Text(
+                        'Micro occupé, reprise auto',
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: Color(0xffb45309),
+                        ),
+                      ),
+                    ),
                   Text(
                     '${service.duration ~/ 60}:${(service.duration.toInt() % 60).toString().padLeft(2, '0')}',
                     style: const TextStyle(
@@ -125,7 +138,16 @@ class VisitRecordingButton extends StatelessWidget {
                       : () async {
                           try {
                             if (recording) {
-                              await service.stop();
+                              final discarded = await service.stop();
+                              if (discarded && context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text(
+                                      'Enregistrement de moins de 2 min : il n’est ni envoyé ni conservé.',
+                                    ),
+                                  ),
+                                );
+                              }
                             } else {
                               await service.start(dossier);
                             }
