@@ -55,6 +55,7 @@ import '../services/pdf_ink_service.dart';
 import '../services/pdf_ink_geometry.dart';
 import '../services/web_pdf_export.dart';
 import '../services/sync_engine.dart';
+import '../services/app_error_log.dart';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -3797,7 +3798,9 @@ class _WebPdfAnnotatorWrapperState extends State<_WebPdfAnnotatorWrapper> {
       if (comma > 0) {
         try {
           bytes = base64Decode(dataUrl.substring(comma + 1));
-        } catch (_) {}
+        } catch (error, stack) {
+          logSwallowedError('documents_screen._open', error, stack);
+        }
       }
     }
     // 2. URL distante : on tente d'abord le cache (offline-friendly),
@@ -4515,7 +4518,9 @@ class _PdfAnnotatorWrapperState extends State<_PdfAnnotatorWrapper> {
     } finally {
       try {
         await File(output).delete();
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('documents_screen.savePdfDocument', error, stack);
+      }
     }
     _dirtyPages.clear();
     hasLegacyInk = false;

@@ -8,6 +8,7 @@ import 'local_database.dart';
 import 'media_cache_service.dart';
 import 'offline_vault.dart';
 import 'sync_engine.dart';
+import 'app_error_log.dart';
 
 class RetirementFundsRepository {
   Future<void> deleteLocalFund(String fundId) async {
@@ -110,7 +111,9 @@ class RetirementFundsRepository {
     if (urls.isEmpty) return;
     try {
       await MediaCacheService.instance.prefetchAll(urls);
-    } catch (_) {}
+    } catch (error, stack) {
+      logSwallowedError('retirement_funds_repository._prefetchLogos', error, stack);
+    }
   }
 
   Future<void> upsertFund(RetirementFund fund) async {

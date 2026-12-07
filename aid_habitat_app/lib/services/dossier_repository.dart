@@ -16,6 +16,7 @@ import 'housing_visit_handoff.dart';
 import 'collection_mutation_contract.dart';
 import 'context_sync_protocol.dart';
 import 'visit_recommendations_publication.dart';
+import 'app_error_log.dart';
 
 class SyncConflictReview {
   SyncConflictReview._({
@@ -2120,7 +2121,9 @@ class DossierRepository {
       try {
         final decoded = jsonDecode(raw);
         if (decoded is Map) map = decoded.cast<String, dynamic>();
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('dossier_repository._extractRoomsBreakdownToColumns', error, stack);
+      }
     }
     if (map == null) return const {};
     String encodeList(dynamic value, String level) {
@@ -3177,13 +3180,17 @@ class DossierRepository {
       if (key == 'trusted_person_json' && value is String && value.isNotEmpty) {
         try {
           out['trustedPerson'] = jsonDecode(value);
-        } catch (_) {}
+        } catch (error, stack) {
+          logSwallowedError('dossier_repository._mapPatientFieldsToApi', error, stack);
+        }
         return;
       }
       if (key == 'occupants_json' && value is String && value.isNotEmpty) {
         try {
           out['occupants'] = jsonDecode(value);
-        } catch (_) {}
+        } catch (error, stack) {
+          logSwallowedError('dossier_repository._mapPatientFieldsToApi', error, stack);
+        }
         return;
       }
       // Pass-through (rare): already camelCase or unknown.

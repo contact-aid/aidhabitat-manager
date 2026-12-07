@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../components/brand_colors.dart';
 import '../services/data_service.dart';
 import '../services/external_launcher.dart';
+import '../services/app_error_log.dart';
 
 /// ANAH module screen — embeds the MaPrimeAdapt' portal directly inside the
 /// app via an in-app WebView. Fallback to Safari with a toolbar button if the
@@ -861,7 +862,9 @@ class _WebViewHostState extends State<_WebViewHost> {
                 );
                 // ignore: avoid_print
                 print('[ANAH] DOM size after load: $size');
-              } catch (_) {}
+              } catch (error, stack) {
+                logSwallowedError('anah_screen.onLoadStop', error, stack);
+              }
               // Workaround macOS : force un reflow CSS via JS au premier load
               // uniquement — secoue le compositor WebKit pour afficher le
               // contenu, sans détruire la WebView.
@@ -883,7 +886,9 @@ class _WebViewHostState extends State<_WebViewHost> {
                     })();
                   ''',
                   );
-                } catch (_) {}
+                } catch (error, stack) {
+                  logSwallowedError('anah_screen.onLoadStop', error, stack);
+                }
               }
             },
             onProgressChanged: (c, p) => widget.onProgress?.call(p),

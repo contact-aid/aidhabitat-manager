@@ -11,6 +11,7 @@ import '../../components/brand_colors.dart';
 import '../../components/form_widgets.dart';
 import '../../components/soft_transitions.dart';
 import '../../components/two_threshold_swipe.dart';
+import '../../services/pending_saves.dart';
 
 /// Contexte de vie tab — parité 1:1 avec la version React (`ContextForm`).
 ///
@@ -92,6 +93,7 @@ class _ContextTabState extends State<ContextTab>
   @override
   void initState() {
     super.initState();
+    PendingSaves.register(this, _flushForReport);
     VisitReportEdits.register(
       this,
       () => widget.dossier.patient.id,
@@ -166,6 +168,7 @@ class _ContextTabState extends State<ContextTab>
 
   @override
   void dispose() {
+    PendingSaves.unregister(this);
     VisitReportEdits.unregister(this);
     final hadPendingSave = _saveTimer?.isActive ?? false;
     _saveTimer?.cancel();

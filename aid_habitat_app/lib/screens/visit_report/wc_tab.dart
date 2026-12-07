@@ -8,6 +8,7 @@ import '../../services/save_debounce.dart';
 import '../../components/brand_colors.dart';
 import '../../components/form_widgets.dart';
 import '../../components/soft_transitions.dart';
+import '../../services/pending_saves.dart';
 import 'bathroom_tab.dart'
     show
         SanitaryLevelIcon,
@@ -109,6 +110,7 @@ class _WcTabState extends State<WcTab> with AutomaticKeepAliveClientMixin {
   @override
   void initState() {
     super.initState();
+    PendingSaves.register(this, _flushPendingSave);
     widget.controller?._attach(_flushPendingSave, _selectLevelField);
     _load();
     // Refactor 2026-05-12 : suppression du polling 2 s. L'onglet WC
@@ -120,6 +122,7 @@ class _WcTabState extends State<WcTab> with AutomaticKeepAliveClientMixin {
 
   @override
   void dispose() {
+    PendingSaves.unregister(this);
     widget.controller?._detach(_flushPendingSave);
     final hadPendingSave = _saveTimer?.isActive ?? false;
     _saveTimer?.cancel();

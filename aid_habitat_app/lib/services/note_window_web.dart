@@ -27,6 +27,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:html' as html;
+import 'app_error_log.dart';
 
 const _kIpcChannelName = 'aidhabitat-note-ipc';
 const _kFrameStoragePrefix = 'aidhabitat-note-frame';
@@ -180,7 +181,9 @@ bool tryOpenNoteWindow({
   try {
     // ignore: invalid_assignment
     (win as dynamic).opener = null;
-  } catch (_) {}
+  } catch (error, stack) {
+    logSwallowedError('note_window_web.tryOpenNoteWindow', error, stack);
+  }
   // `WindowBase` n'est jamais null en pratique — Safari peut toutefois
   // renvoyer un objet "fermé" en cas de popup blocker. On considère que
   // l'ouverture a tenté ; si elle est bloquée, l'utilisateur verra

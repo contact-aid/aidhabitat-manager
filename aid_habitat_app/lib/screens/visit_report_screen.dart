@@ -50,6 +50,7 @@ import 'visit_report/photos_tab.dart';
 import 'visit_report/recommendations_tab.dart';
 import 'visit_report/plans_tab.dart';
 import 'visit_report/summary_tab.dart';
+import '../services/app_error_log.dart';
 
 /// In-memory cache of the last active tab index per dossier, so navigating
 /// away from the visit report and back returns the user to the same tab
@@ -539,7 +540,9 @@ class _VisitReportScreenState extends State<VisitReportScreen>
           if (decoded['text']?.toString() == text) return;
           strokes = (decoded['strokes'] as List?) ?? const [];
         }
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('visit_report_screen._persistNoteText', error, stack);
+      }
     }
     final merged = jsonEncode({'version': 1, 'text': text, 'strokes': strokes});
     await _dataService.saveNoteDrawingJson(
@@ -597,7 +600,9 @@ class _VisitReportScreenState extends State<VisitReportScreen>
       if (decoded is Map<String, dynamic>) {
         return decoded['text']?.toString() ?? '';
       }
-    } catch (_) {}
+    } catch (error, stack) {
+      logSwallowedError('visit_report_screen._extractTextFromDrawingJson', error, stack);
+    }
     return '';
   }
 
