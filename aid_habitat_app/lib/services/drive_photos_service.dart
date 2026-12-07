@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 
 import 'app_config.dart';
 import 'nocodb_api_client.dart' show SyncSessionScope;
+import 'byte_lru_cache.dart';
 import 'app_error_log.dart';
 
 /// Photo rangée dans le dossier « 4 - Photos » du client sur Google Drive.
@@ -81,7 +82,7 @@ class DrivePhotosService {
   DrivePhotosService({http.Client? client}) : _client = client ?? http.Client();
 
   final http.Client _client;
-  final Map<String, Uint8List> _thumbnailCache = {};
+  final ByteLruCache _thumbnailCache = ByteLruCache(maxBytes: 16 * 1024 * 1024);
 
   static const _listTimeout = Duration(seconds: 30);
   static const _fileTimeout = Duration(seconds: 90);

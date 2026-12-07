@@ -22,6 +22,7 @@ import '../../components/form_widgets.dart';
 import '../../components/soft_transitions.dart';
 import '../../components/two_threshold_swipe.dart';
 import 'retirement_fund_selection.dart' as retirement_fund_selection;
+import '../../services/pending_saves.dart';
 
 /// Bénéficiaire tab — parité 1:1 avec la version React (`BeneficiaryForm`).
 ///
@@ -264,6 +265,9 @@ class _BeneficiaryTabState extends State<BeneficiaryTab>
   @override
   void initState() {
     super.initState();
+    PendingSaves.register(this, () async {
+      if (_hasPendingSave) await _save();
+    });
     widget.controller?._attach(_flushPendingSave);
     _subSectionIndex = widget.initialSubSection.clamp(0, 3);
     _loadFromDossier();
@@ -461,6 +465,7 @@ class _BeneficiaryTabState extends State<BeneficiaryTab>
 
   @override
   void dispose() {
+    PendingSaves.unregister(this);
     widget.controller?._detach(_flushPendingSave);
     _disposed = true;
     _refSub?.cancel();

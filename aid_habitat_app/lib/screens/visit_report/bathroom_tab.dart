@@ -11,6 +11,7 @@ import '../../components/brand_colors.dart';
 import '../../components/cta_text_style.dart';
 import '../../components/form_widgets.dart';
 import '../../components/soft_transitions.dart';
+import '../../services/pending_saves.dart';
 
 /// Ordered level catalog — must match accessibility_tab `_kLevelConfigs`.
 /// Used to read which levels have the given "target" room (Salle de bain /
@@ -302,6 +303,7 @@ class _BathroomTabState extends State<BathroomTab>
   @override
   void initState() {
     super.initState();
+    PendingSaves.register(this, _flushPendingSave);
     widget.controller?._attach(_flushPendingSave, _selectLevelField);
     _load();
     // Refactor 2026-05-12 : suppression du polling 2 s. Sanitaires
@@ -311,6 +313,7 @@ class _BathroomTabState extends State<BathroomTab>
 
   @override
   void dispose() {
+    PendingSaves.unregister(this);
     widget.controller?._detach(_flushPendingSave);
     final hadPendingSave = _saveTimer?.isActive ?? false;
     _saveTimer?.cancel();

@@ -28,6 +28,7 @@ import '../services/save_debounce.dart';
 import '../services/visit_date_time.dart';
 import 'conflict_resolution_screen.dart';
 import 'dossier_workspace_screen.dart';
+import '../services/pending_saves.dart';
 
 /// Dossier overview and beneficiary identities, saved through the offline repository.
 class DossierScreen extends StatefulWidget {
@@ -127,6 +128,9 @@ class _DossierScreenState extends State<DossierScreen> {
   @override
   void initState() {
     super.initState();
+    PendingSaves.register(this, () async {
+      if (_saveTimer?.isActive ?? false) await _flushPendingSave();
+    });
     _repository = widget.repository ?? DossierRepository();
     _loadFromDossier();
 
@@ -212,6 +216,7 @@ class _DossierScreenState extends State<DossierScreen> {
 
   @override
   void dispose() {
+    PendingSaves.unregister(this);
     _refSub?.cancel();
     // Flush last-shot synchrone si une saisie attendait le debounce.
     // dispose() ne peut pas await, mais _save() écrit en SQLite avec
