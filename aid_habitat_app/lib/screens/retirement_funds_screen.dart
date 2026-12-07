@@ -22,6 +22,7 @@ import '../services/media_cache_service.dart';
 import '../services/retirement_funds_repository.dart';
 import '../services/sync_engine.dart';
 import '../services/web_file_picker.dart';
+import '../services/app_error_log.dart';
 
 class RetirementFundsScreen extends StatefulWidget {
   /// Cache le header (titre + barre de recherche) — utilisé quand l'écran
@@ -73,7 +74,9 @@ class _RetirementFundsScreenState extends State<RetirementFundsScreen> {
         _funds = refreshed;
         _isLoading = false;
       });
-    } catch (_) {}
+    } catch (error, stack) {
+      logSwallowedError('retirement_funds_screen._refetchFromCacheAfterPull', error, stack);
+    }
   }
 
   @override

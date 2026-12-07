@@ -14,6 +14,7 @@ import '../../components/form_widgets.dart';
 import '../../components/year_picker_field.dart';
 import '../../components/soft_transitions.dart';
 import '../../services/pending_saves.dart';
+import '../../services/app_error_log.dart';
 
 /// Accessibilité tab — refonte :
 ///   Général : type logement · années · surface · chauffage · niveaux
@@ -586,7 +587,9 @@ class _AccessibilityTabState extends State<AccessibilityTab>
             .map((e) => e.key.toString())
             .toSet();
       }
-    } catch (_) {}
+    } catch (error, stack) {
+      logSwallowedError('accessibility_tab._parseHeatingJson', error, stack);
+    }
     return {};
   }
 
