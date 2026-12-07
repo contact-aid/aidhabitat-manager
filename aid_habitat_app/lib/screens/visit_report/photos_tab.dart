@@ -24,6 +24,7 @@ import '../../services/media_cache_service.dart';
 import '../../services/sync_engine.dart';
 import '../../services/web_file_picker.dart';
 import 'drive_photo_picker.dart';
+import '../../services/app_error_log.dart';
 
 /// Onglet « Photos » du relevé de visite — alimente la page 8 du
 /// rapport PDF (« Photos du logement »).
@@ -242,7 +243,9 @@ class _PhotosTabState extends State<PhotosTab>
           _resolvePhotoBytes(d);
         }
       }
-    } catch (_) {}
+    } catch (error, stack) {
+      logSwallowedError('photos_tab._refreshRemotePhotos', error, stack);
+    }
   }
 
   /// Regex strict pour parser le suffixe ` (#N)` à la fin d'un tag
@@ -626,7 +629,9 @@ class _PhotosTabState extends State<PhotosTab>
       // Pull silencieux pour aligner l'ordre / l'état serveur canonique.
       // `silent: true` évite tout spinner / flash de loading visible.
       if (mounted) await _refresh(silent: true);
-    } catch (_) {}
+    } catch (error, stack) {
+      logSwallowedError('photos_tab._persistPlaceholdersInBackground', error, stack);
+    }
   }
 
   Future<void> _persistPicked(XFile xfile, String categoryTag) async {
@@ -1939,7 +1944,9 @@ Future<Uint8List?> _resolvePhotoBytes(DocItem doc) async {
         final b64 = dataUrl.split(',').last;
         final decoded = base64Decode(b64);
         if (_looksLikeImageBytes(decoded)) return decoded;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('photos_tab._resolvePhotoBytes', error, stack);
+      }
     }
     if (!kIsWeb) {
       final localPath = doc.localPath;
@@ -1949,7 +1956,9 @@ Future<Uint8List?> _resolvePhotoBytes(DocItem doc) async {
           if (await file.exists()) {
             return await file.readAsBytes();
           }
-        } catch (_) {}
+        } catch (error, stack) {
+          logSwallowedError('photos_tab._resolvePhotoBytes', error, stack);
+        }
       }
     }
     final url = doc.url?.trim() ?? '';
@@ -1980,7 +1989,9 @@ Future<Uint8List?> _resolvePhotoBytes(DocItem doc) async {
           );
           if (file != null) return await file.readAsBytes();
         }
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('photos_tab._resolvePhotoBytes', error, stack);
+      }
     }
     return null;
   }();

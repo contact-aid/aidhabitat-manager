@@ -23,6 +23,7 @@ import 'dart:html' as html;
 import 'dart:typed_data';
 
 import 'file_drop_listener.dart';
+import 'app_error_log.dart';
 
 class _WebFileDropListener implements FileDropListener {
   bool _activated = false;
@@ -66,7 +67,9 @@ class _WebFileDropListener implements FileDropListener {
       try {
         final dt = (e as dynamic).dataTransfer;
         if (dt != null) dt.dropEffect = 'copy';
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('file_drop_listener_web._attach', error, stack);
+      }
       _overCtrl.add(FileDropOverEvent(
         viewportX: e.client.x.toDouble(),
         viewportY: e.client.y.toDouble(),

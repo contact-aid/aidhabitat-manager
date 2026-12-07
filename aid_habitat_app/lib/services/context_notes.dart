@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'app_error_log.dart';
 
 const environmentTextTabKey = 'Bénéficiaire-Notes';
 const habitsTextTabKey = 'Contexte de vie-Habitudes';
@@ -40,7 +41,9 @@ String projectContextText(
         drawing =
             jsonDecode(page['drawingJson'] as String? ?? '{}')
                 as Map<String, dynamic>;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('context_notes.projectContextText', error, stack);
+      }
       if (drawing['deleted'] == true) continue;
       final text =
           drawing['text'] is String &&

@@ -18,6 +18,7 @@ import 'note_repository.dart';
 import 'dossier_repository.dart';
 import 'visit_assistant_store.dart';
 import 'visit_audio_meter.dart';
+import 'app_error_log.dart';
 
 class VisitAssistantConfig {
   static const enabled = bool.fromEnvironment(
@@ -253,7 +254,9 @@ class VisitAssistantService extends ChangeNotifier with WidgetsBindingObserver {
       try {
         message =
             (jsonDecode(response.body) as Map)['error']?.toString() ?? message;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('visit_assistant_service._request', error, stack);
+      }
       throw StateError(message);
     }
     final decoded = jsonDecode(response.body) as Map<String, dynamic>;

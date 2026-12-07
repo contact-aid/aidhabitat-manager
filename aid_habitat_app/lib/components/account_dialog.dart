@@ -15,6 +15,7 @@ import '../services/web_file_picker.dart';
 import '../services/profile_photo_image.dart';
 import 'brand_colors.dart';
 import 'sync_operation_diagnostic_dialog.dart';
+import 'app_error_log_dialog.dart';
 import 'cached_remote_image.dart';
 import 'confirmation_dialog.dart';
 
@@ -640,6 +641,12 @@ class _AccountDialogState extends State<AccountDialog> {
                         : _showPendingSyncDetails,
                     icon: const Icon(LucideIcons.list, size: 16),
                     label: const Text('Sauvegardes en attente'),
+                  ),
+                  OutlinedButton.icon(
+                    key: const ValueKey('open-app-error-log'),
+                    onPressed: () => showAppErrorLogDialog(context),
+                    icon: const Icon(LucideIcons.alertTriangle, size: 16),
+                    label: const Text('Journal des erreurs'),
                   ),
                   if (widget.currentUser.role == LocalUserRole.admin)
                     OutlinedButton.icon(

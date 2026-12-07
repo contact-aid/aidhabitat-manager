@@ -6,6 +6,7 @@ import 'package:http/http.dart' as http;
 
 import 'app_config.dart';
 import 'nocodb_api_client.dart' show SyncSessionScope;
+import 'app_error_log.dart';
 
 /// Photo rangée dans le dossier « 4 - Photos » du client sur Google Drive.
 class DrivePhoto {
@@ -108,7 +109,9 @@ class DrivePhotosService {
     try {
       final decoded = jsonDecode(response.body);
       if (decoded is Map && decoded['error'] is String) return decoded['error'] as String;
-    } catch (_) {}
+    } catch (error, stack) {
+      logSwallowedError('drive_photos_service._errorMessage', error, stack);
+    }
     return 'Erreur serveur (${response.statusCode})';
   }
 

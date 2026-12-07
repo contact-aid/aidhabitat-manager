@@ -15,6 +15,7 @@ import '../services/document_content_url.dart';
 import '../services/pdf_ink_service.dart';
 import '../services/media_cache_service.dart';
 import 'brand_colors.dart';
+import '../services/app_error_log.dart';
 
 export '../services/document_content_url.dart' show documentPreviewUrl;
 
@@ -378,7 +379,9 @@ class _PdfThumbnailState extends State<PdfThumbnail> {
         } finally {
           try {
             await file.delete();
-          } catch (_) {}
+          } catch (error, stack) {
+            logSwallowedError('doc_thumbnails._load', error, stack);
+          }
         }
         if (!mounted || widget.cacheKey != cacheKey) return;
         _cache[cacheKey] = bytes;
@@ -607,10 +610,14 @@ class _PdfThumbnailFromBytesState extends State<PdfThumbnailFromBytes> {
     } finally {
       try {
         await page?.close();
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('doc_thumbnails._renderPreview', error, stack);
+      }
       try {
         await doc?.close();
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('doc_thumbnails._renderPreview', error, stack);
+      }
     }
   }
 
