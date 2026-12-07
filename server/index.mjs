@@ -1,5 +1,6 @@
 import { resolveWikiPrimaryTag } from './wikiLibraryTags.mjs';
 import { fitWikiImageDataUrl } from './wikiImage.mjs';
+import { wikiImagePatch } from './wikiLibrarySync.mjs';
 import { normalizeHousingAccessBaseline, sameHousingSourceVersion } from './housingNullableAccess.mjs';
 import { createJournaledHousingWriter } from './housingWriteJournal.mjs';
 import { joinReportNotePagesText } from './reports/noteText.mjs';
@@ -2155,40 +2156,59 @@ const syncLocalWikiStoreToNocodb = async () => {
   );
 
   for (const item of localItems) {
-    const primaryTag = stringValue(asArray(item.tags)[0]).trim();
-    const primaryTagRecord = primaryTag ? normalizedMap.get(primaryTag.toLowerCase()) : undefined;
-    const payload = {
-      uuid_source: stringValue(item.id),
-      titre: stringValue(item.title),
-      photos: stringValue(item.imageUrl),
-      contenu: serializeWikiContent({
-        description: item.description,
-        category: item.category,
-        tags: item.tags,
-      }),
-      wiki_tags_id: primaryTagRecord ? Number(primaryTagRecord.id) : null,
-    };
+    // Une ligne en échec (image impossible à réduire, refus NocoDB) ne doit
+    // plus bloquer la synchro des autres ni la faire échouer à chaque appel.
+    try {
+      const primaryTag = stringValue(asArray(item.tags)[0]).trim();
+      const primaryTagRecord = primaryTag ? normalizedMap.get(primaryTag.toLowerCase()) : undefined;
+      const existing = wikiByUuid.get(stringValue(item.id));
+      const image = await wikiImagePatch({
+        desiredImageUrl: item.imageUrl,
+        existing: existing ? {
+          photoBase64: field(existing, 'photo_base64'),
+          photos: field(existing, 'photos'),
+          mappedImageUrl: mapWikiRecordToItem(existing).imageUrl,
+        } : null,
+        fitImage: fitWikiImageDataUrl,
+      });
+      const payload = {
+        uuid_source: stringValue(item.id),
+        titre: stringValue(item.title),
+        ...image.fields,
+        contenu: serializeWikiContent({
+          description: item.description,
+          category: item.category,
+          tags: item.tags,
+        }),
+        wiki_tags_id: primaryTagRecord ? Number(primaryTagRecord.id) : null,
+      };
 
-    const existing = wikiByUuid.get(stringValue(item.id));
-    if (!existing) {
-      const created = await createRecord(TABLES.wiki, payload);
-      wikiRecords.push(created);
-      wikiByUuid.set(stringValue(item.id), created);
-      continue;
-    }
+      if (!existing) {
+        const created = await createRecord(TABLES.wiki, payload);
+        wikiRecords.push(created);
+        wikiByUuid.set(stringValue(item.id), created);
+        continue;
+      }
 
-    const existingMetadata = parseWikiContent(field(existing, 'contenu'));
-    const existingPrimaryTagId = field(existing, 'wiki_tags_id');
-    const shouldUpdate =
-      stringValue(field(existing, 'titre')) !== payload.titre
-      || stringValue(field(existing, 'photos')) !== payload.photos
-      || stringValue(existingMetadata.description) !== stringValue(item.description)
-      || stringValue(existingMetadata.category) !== stringValue(item.category)
-      || JSON.stringify(asArray(existingMetadata.tags)) !== JSON.stringify(asArray(item.tags))
-      || String(existingPrimaryTagId ?? '') !== String(payload.wiki_tags_id ?? '');
+      const existingMetadata = parseWikiContent(field(existing, 'contenu'));
+      const existingPrimaryTagId = field(existing, 'wiki_tags_id');
+      const shouldUpdate =
+        stringValue(field(existing, 'titre')) !== payload.titre
+        || image.changed
+        || stringValue(existingMetadata.description) !== stringValue(item.description)
+        || stringValue(existingMetadata.category) !== stringValue(item.category)
+        || JSON.stringify(asArray(existingMetadata.tags)) !== JSON.stringify(asArray(item.tags))
+        || String(existingPrimaryTagId ?? '') !== String(payload.wiki_tags_id ?? '');
 
-    if (shouldUpdate) {
-      await updateRecord(TABLES.wiki, existing.id, payload);
+      if (shouldUpdate) {
+        await updateRecord(TABLES.wiki, existing.id, payload);
+      }
+    } catch (error) {
+      console.error(
+        '[wiki] synchro NocoDB impossible pour un élément de la Bibliothèque',
+        stringValue(item.id),
+        error?.message || error,
+      );
     }
   }
 
