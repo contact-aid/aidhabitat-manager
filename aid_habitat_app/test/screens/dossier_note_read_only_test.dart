@@ -19,7 +19,7 @@ void main() {
 
   test('page navigation hydrates note text without firing its listener', () {
     final source = File('lib/components/notes_widget.dart').readAsStringSync();
-    final start = source.indexOf('void _switchPage(int page)');
+    final start = source.indexOf('Future<void> _switchPage(int page) async');
     final end = source.indexOf('\n  /// Pousse les flags', start);
 
     expect(start, greaterThanOrEqualTo(0));
