@@ -45,7 +45,29 @@ const asNumber = (value) => {
 };
 
 /** Explicit allowlist: no accessibility, autonomy, bathroom, WC, or report note. */
-export function projectAirtableDossier({ dossier, client }, { enhancedWeb = true } = {}) {
+const parisDay = (value) => {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Europe/Paris', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(date);
+};
+
+// Airtable passe un dossier à l'étape « 2. Envoi du dossier » dès que
+// « RDV réalisé ? » vaut OUI, et une automatisation le coche le matin même de
+// la visite. Les apps déjà installées (iPad ≤ 119) cachent alors un rendez-vous
+// du jour sans date d'envoi. Tant que la visite n'est pas passée (jour de Paris)
+// et qu'aucun envoi n'est daté, l'app reçoit donc « 1b. Rendez-vous pris » :
+// le dossier reste dans « Visite à faire » et passe en « Rapport à faire » le
+// lendemain, comme les autres. Airtable n'est pas modifié.
+export function appAirtableStage(stage, visitDate, sentDate, now = new Date()) {
+  if (!/^2\b|^2\./.test(String(stage ?? '').trim()) || sentDate) return stage;
+  const visitDay = parisDay(visitDate);
+  if (!visitDay || visitDay < parisDay(now)) return stage;
+  return '1b. Rendez-vous pris';
+}
+
+export function projectAirtableDossier({ dossier, client }, { enhancedWeb = true, now = new Date() } = {}) {
   const source = dossier?.fields || {};
   const person = client?.fields || {};
   const beneficiary = {};
@@ -88,7 +110,8 @@ export function projectAirtableDossier({ dossier, client }, { enhancedWeb = true
   if (enhancedWeb) {
     dossierPatch.visit_date = first(source['Date du RDV avec heure']) || null;
     dossierPatch.airtable_stage = normalized(first(source['Annulé ?'])) === 'oui'
-      ? 'Annulé' : first(source.Etape);
+      ? 'Annulé' : appAirtableStage(first(source.Etape), dossierPatch.visit_date,
+        first(source['Date envoi dossier']), now);
     dossierPatch.airtable_report_sent_date = first(source['Date envoi dossier']);
   }
   const nature = normalized(first(source['Nature des travaux conca']));
