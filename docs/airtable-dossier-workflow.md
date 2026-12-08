@@ -14,8 +14,9 @@ Le classement des dossiers actualisés utilise ces règles, dans cet ordre :
   un rapport précédent et ne masque pas la nouvelle visite ni son rapport à faire.
 - Un rendez-vous antérieur à aujourd’hui place le dossier sans envoi dans
   « Rapport à faire », quelle que soit son étape.
-- Un rendez-vous aujourd’hui ou à venir apparaît dans « Visite à faire »
-  pour les étapes `1a. Rendez-vous à Prendre` et `1b. Rendez-vous pris`.
+- Un rendez-vous aujourd’hui ou à venir sans envoi apparaît dans « Visite à faire »,
+  quelle que soit l’étape (y compris `2. Envoi du dossier` quand « RDV réalisé ? »
+  est coché avant ou pendant la visite).
 - Une date de rendez-vous absente ou illisible exclut les deux sections à faire.
 
 La comparaison des jours utilise Europe/Paris. Le basculement intervient dès le

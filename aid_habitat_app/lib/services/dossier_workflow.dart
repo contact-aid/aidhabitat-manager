@@ -38,7 +38,11 @@ DossierBucket? dossierBucket(Dossier dossier, {DateTime? now}) {
     }
     if (visit == null) return null;
     if (past) return DossierBucket.rapportAFaire;
-    return scheduledStage ? DossierBucket.visiteAFaire : null;
+    // Une étape avancée sans date d'envoi (ex. « RDV réalisé ? » coché dans
+    // Airtable avant ou pendant la visite) ne doit jamais faire disparaître
+    // un rendez-vous du jour ou à venir. Une étape vide (« N°Etape » 10,
+    // dossier clos) reste hors des visites à faire.
+    return stage.isEmpty ? null : DossierBucket.visiteAFaire;
   }
   if (dossier.status.index >= DossierStatus.IN_PROGRESS.index) {
     return DossierBucket.rapportEnvoye;
