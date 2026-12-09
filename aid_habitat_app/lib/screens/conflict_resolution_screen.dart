@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:lucide_icons/lucide_icons.dart';
 
 import '../models/types.dart';
+import '../services/app_error_log.dart';
 import '../services/data_service.dart';
 import '../services/dossier_repository.dart';
 import '../services/sync_mutation.dart';
@@ -37,6 +39,7 @@ class _ConflictResolutionScreenState extends State<ConflictResolutionScreen> {
   bool _loading = true;
   bool _resolving = false;
   String? _error;
+  String? _errorDetail;
   final Map<String, Map<String, bool>> _fieldChoices = {};
 
   @override
@@ -50,6 +53,7 @@ class _ConflictResolutionScreenState extends State<ConflictResolutionScreen> {
     setState(() {
       _loading = true;
       _error = null;
+      _errorDetail = null;
     });
     try {
       final reviews =
@@ -61,13 +65,34 @@ class _ConflictResolutionScreenState extends State<ConflictResolutionScreen> {
         _fieldChoices.clear();
         _loading = false;
       });
-    } catch (error) {
+    } catch (error, stack) {
+      // Avant (déc. 2026) l'erreur était avalée : l'écran affichait
+      // « Comparaison momentanément indisponible » sans laisser de trace,
+      // même quand Internet fonctionnait. On la garde désormais dans
+      // Mon compte > Journal des erreurs, avec l'état des modifications
+      // en attente, et on l'affiche en petit sous le message.
+      logSwallowedError('conflict_review.load', error, stack);
+      unawaited(_logPendingConflicts());
       if (!mounted) return;
       setState(() {
         _loading = false;
         _error =
             'Comparaison momentanément indisponible. Vos modifications restent sur cet appareil. Vérifiez Internet puis actualisez.';
+        _errorDetail = error.toString();
       });
+    }
+  }
+
+  Future<void> _logPendingConflicts() async {
+    try {
+      final summary = await DataService().describeDossierConflictOperations(
+        widget.localDossier.id,
+      );
+      if (summary.isNotEmpty) {
+        AppErrorLog.instance.record('conflict_review.operations', summary);
+      }
+    } catch (error, stack) {
+      logSwallowedError('conflict_review.operations', error, stack);
     }
   }
 
@@ -167,11 +192,27 @@ class _ConflictResolutionScreenState extends State<ConflictResolutionScreen> {
                 if (_error != null)
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 16),
-                    child: Text(
-                      _error!,
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.error,
-                      ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          _error!,
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.error,
+                          ),
+                        ),
+                        if (_errorDetail != null) ...[
+                          const SizedBox(height: 8),
+                          SelectableText(
+                            'Détail : $_errorDetail',
+                            key: const ValueKey('conflict-review-error-detail'),
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: Theme.of(context).hintColor,
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ),
                 if (_reviews.isEmpty && _error == null)

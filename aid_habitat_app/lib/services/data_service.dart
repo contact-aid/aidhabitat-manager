@@ -1478,6 +1478,12 @@ class DataService {
     return reviews;
   }
 
+  /// Résumé lisible des modifications en conflit d'un dossier (type,
+  /// identifiant, dernière erreur du serveur), pour le journal local
+  /// quand la comparaison ne peut pas être construite.
+  Future<String> describeDossierConflictOperations(String dossierId) =>
+      _dossierRepository.describeConflictOperations(dossierId);
+
   Future<bool> retryOriginalOccupantConflict(SyncConflictReview review) async {
     final queued = await _syncRepository.retryOriginalOccupantConflict(
       operationId: review.operationId,
