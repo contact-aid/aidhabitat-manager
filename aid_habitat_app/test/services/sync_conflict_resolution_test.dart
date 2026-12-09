@@ -803,6 +803,15 @@ void main() {
     expect((await db.query('sync_operations')).single['status'], 'conflict');
   });
 
+  test('conflict summary names each blocked change for the error log', () async {
+    await dossiers.updatePatient('patient-1', {'phone': '456'});
+    await conflict('patient');
+    final summary = await dossiers.describeConflictOperations('dossier-1');
+    expect(summary, contains('conflits=1'));
+    expect(summary, contains('patient/update'));
+    expect(summary, contains('synthetic conflict'));
+  });
+
   test('review from a different dossier or patient is rejected', () async {
     await dossiers.updatePatient('patient-1', {'first_name': 'Local'});
     await conflict('patient');
