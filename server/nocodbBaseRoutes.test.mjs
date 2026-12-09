@@ -62,3 +62,14 @@ test('liste des tables de la base ; autres routes laissées telles quelles', asy
   assert.equal(await requestOnV3Base({ method: 'PATCH', path: '/api/v1/db/data/bulk/noco/pB/tD/all?where=x', body: {}, baseId: 'pB', send }), undefined);
   assert.equal(await requestOnV3Base({ method: 'GET', path: '/api/v2/meta/bases/autre/tables', baseId: 'pB', send }), undefined);
 });
+
+test('NOCODB_NO_CREATE_TABLE_IDS bloque seulement la création dans les tables listées', async () => {
+  const { blockedCreate, noCreateTableIds } = await import('./nocodbBaseRoutes.mjs');
+  const blocked = noCreateTableIds({ NOCODB_NO_CREATE_TABLE_IDS: ' tBen , tDos ' });
+  assert.equal(blocked.size, 2);
+  assert.equal(blockedCreate({ method: 'POST', path: '/api/v2/tables/tBen/records', blocked })?.statusCode, 409);
+  assert.equal(blockedCreate({ method: 'POST', path: '/api/v1/db/data/noco/pB/tDos', blocked })?.statusCode, 409);
+  assert.equal(blockedCreate({ method: 'PATCH', path: '/api/v2/tables/tBen/records', blocked }), null);
+  assert.equal(blockedCreate({ method: 'POST', path: '/api/v2/tables/tAutre/records', blocked }), null);
+  assert.equal(blockedCreate({ method: 'POST', path: '/api/v2/tables/tBen/records', blocked: noCreateTableIds({}) }), null);
+});

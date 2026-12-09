@@ -9,7 +9,7 @@ import {
   parseNocodbRestTimeoutMs,
   shouldFallbackToRestAfterMcpError,
 } from './nocodbRequestDeadline.mjs';
-import { baseRoutesMode, requestOnV3Base } from './nocodbBaseRoutes.mjs';
+import { baseRoutesMode, blockedCreate, noCreateTableIds, requestOnV3Base } from './nocodbBaseRoutes.mjs';
 
 dotenv.config({ path: '.env.local' });
 dotenv.config();
@@ -147,8 +147,11 @@ const buildRestUrl = (path, query = {}) => {
 // Base au format NocoDB v3 (base CRM) : NOCODB_BASE_ROUTES=v3 traduit les routes « par table »
 // en routes qui portent la base (voir nocodbBaseRoutes.mjs). Absent : comportement inchangé.
 const BASE_ROUTES_MODE = baseRoutesMode(process.env);
+const NO_CREATE_TABLE_IDS = noCreateTableIds(process.env);
 
 const restRequest = async (method, path, { query, body, expectedStatuses = [200] } = {}) => {
+  const blocked = blockedCreate({ method, path, blocked: NO_CREATE_TABLE_IDS });
+  if (blocked) throw blocked;
   if (BASE_ROUTES_MODE === 'v3' && BASE_ID) {
     const queryString = query
       ? new URLSearchParams(Object.entries(query).filter(([, value]) => value != null && value !== '')

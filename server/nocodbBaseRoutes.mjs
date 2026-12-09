@@ -27,6 +27,25 @@ export function baseRoutesMode(env = process.env) {
   return String(env.NOCODB_BASE_ROUTES || '').trim().toLowerCase() === 'v3' ? 'v3' : '';
 }
 
+/**
+ * Tables où l'essai sur la copie CRM interdit de créer des lignes (NOCODB_NO_CREATE_TABLE_IDS,
+ * identifiants séparés par des virgules). Créer une ligne y ferait avancer le compteur d'Id
+ * et la copie ne pourrait plus garder les mêmes numéros. Vide : aucune restriction.
+ */
+export function noCreateTableIds(env = process.env) {
+  return new Set(String(env.NOCODB_NO_CREATE_TABLE_IDS || '').split(',').map((id) => id.trim()).filter(Boolean));
+}
+
+/** Erreur si la requête crée des lignes dans une table protégée, sinon null. */
+export function blockedCreate({ method, path, blocked }) {
+  if (method !== 'POST' || !blocked?.size) return null;
+  const match = /^\/api\/v2\/tables\/([^/?]+)\/records(?:\?|$)/.exec(path)
+    || /^\/api\/v1\/db\/data\/(?:bulk\/)?noco\/[^/]+\/([^/?]+)(?:\?|$)/.exec(path)
+    || /^\/api\/v3\/data\/[^/]+\/([^/?]+)\/records(?:\?|$)/.exec(path);
+  if (!match || !blocked.has(decodeURIComponent(match[1]))) return null;
+  return Object.assign(new Error('Création de ligne désactivée pendant l’essai sur la copie CRM.'), { statusCode: 409 });
+}
+
 /** Champ v3 → colonne au format v2 (ce que lisent les gardes de schéma de l'API). */
 export function v2ColumnFromV3Field(field) {
   const uidt = field.type === 'Links' ? 'LinkToAnotherRecord' : field.type;
