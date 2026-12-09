@@ -44,12 +44,29 @@ void main() {
 
   test('steps 1a and 1b with a scheduled appointment are to visit', () {
     expect(bucket(dossier(visit: '2026-10-20')), DossierBucket.visiteAFaire);
-    for (final stage in ['2. Envoi du dossier', '', '1ab']) {
-      expect(bucket(dossier(stage: stage)), isNull);
+    for (final stage in ['2. Envoi du dossier', '1ab']) {
+      expect(bucket(dossier(stage: stage)), DossierBucket.visiteAFaire);
     }
+    expect(bucket(dossier(stage: '')), isNull);
     for (final visit in [null, '', 'invalid']) {
       expect(bucket(dossier(visit: visit)), isNull);
     }
+  });
+
+  test('step 2 ticked before the visit keeps the dossier visible', () {
+    final input = dossier(
+      stage: '2. Envoi du dossier',
+      visit: '2026-10-16T13:00:00Z',
+    );
+    expect(bucket(input), DossierBucket.visiteAFaire);
+    expect(
+      dossierBucket(input, now: DateTime.utc(2026, 10, 17, 8)),
+      DossierBucket.rapportAFaire,
+    );
+    expect(
+      bucket(dossier(stage: '2. Envoi du dossier', sent: '2026-10-16')),
+      DossierBucket.rapportEnvoye,
+    );
   });
 
   test('the four scheduled October appointments in step 1b remain visible', () {
