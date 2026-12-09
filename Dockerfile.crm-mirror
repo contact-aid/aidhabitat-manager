@@ -1,0 +1,19 @@
+# ---------------------------------------------------------------------------
+# Copie automatique app ergo → base CRM (tables « Ergo - … »), toutes les heures.
+# Service Easypanel séparé de l'API : l'arrêter ne touche ni l'API ni NocoDB.
+# Mode d'emploi : docs/bascule-base-crm.md (section « Copie automatique »).
+# ---------------------------------------------------------------------------
+FROM node:24-alpine
+
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci --omit=dev --no-audit --no-fund && npm cache clean --force
+
+COPY server/nocodbTables.mjs ./server/nocodbTables.mjs
+COPY tools/crm-mirror/ ./tools/crm-mirror/
+
+ENV NODE_ENV=production \
+    CRM_MIRROR_REPORT_DIR=/data/crm-mirror
+VOLUME /data
+
+CMD ["node", "tools/crm-mirror/hourly.mjs"]
