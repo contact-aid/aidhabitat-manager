@@ -5,6 +5,7 @@ import 'package:aid_habitat_app/models/types.dart';
 import 'package:aid_habitat_app/services/local_database.dart';
 import 'package:aid_habitat_app/services/note_repository.dart';
 import 'package:aid_habitat_app/services/visit_assistant_store.dart';
+import 'package:aid_habitat_app/services/visit_ai_notes.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -155,5 +156,51 @@ void main() {
     expect((await store.list('coralie')).single['segments'], ['retained']);
     expect((await store.list('christelle')).single['id'], 'b');
     expect(await store.list('other'), isEmpty);
+  });
+  test(
+    'la pop-up qui réécrit le paragraphe de l\'assistant ne le fait pas revenir en double',
+    () async {
+      await save({'text': 'Saisie de l\'ergo', 'strokes': []});
+      await append();
+      final stored = await notes.fetchDrawingJson(
+        patientId: 'patient',
+        dossierId: 'dossier',
+        tabKey: 'Accessibilité-Notes',
+      );
+      expect(jsonDecode(stored!)['text'], "Saisie de l'ergo\n\nComplément IA");
+      // L'ergo réécrit tout le texte dans la pop-up, paragraphe IA compris.
+      const edited = "Saisie de l'ergo\n\nComplément IA reformulé par l'ergo";
+      await notes.saveDrawingJson(
+        patientId: 'patient',
+        dossierId: 'dossier',
+        tabKey: 'Accessibilité-Notes',
+        drawingJson: replaceNoteText(stored, edited)!,
+        mutationOrigin: SyncMutationOrigin.userEdit,
+      );
+      expect((await read())['text'], edited);
+    },
+  );
+  test('replaceNoteText garde le reste de la note et ignore un texte inchangé', () {
+    final existing = jsonEncode({
+      'version': 1,
+      'text': 'Avant',
+      'strokes': [
+        {'x': 1},
+      ],
+      'medicalFlags': [2],
+      'noteTextInitialized': true,
+      'visitAiInsertions': {'r': 'Complément'},
+    });
+    expect(replaceNoteText(existing, 'Avant'), isNull);
+    final next = jsonDecode(replaceNoteText(existing, 'Après')!) as Map;
+    expect(next['text'], 'Après');
+    expect(next['strokes'], [
+      {'x': 1},
+    ]);
+    expect(next['medicalFlags'], [2]);
+    expect(next['noteTextInitialized'], isTrue);
+    expect(next['visitAiInsertions'], {'r': 'Complément'});
+    final deleted = jsonEncode({'text': 'x', 'deleted': true});
+    expect(jsonDecode(replaceNoteText(deleted, 'x')!)['deleted'], isNull);
   });
 }

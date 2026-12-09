@@ -153,6 +153,14 @@ export const validateVisitRecommendationsEnvelope = ({ dossierId, envelope }) =>
     writeId,
     expectedRevision,
     items,
+    // The device applies the list returned by the server, so the server may
+    // answer with a merged list instead of the exact request.
+    mergeAware: envelope.merge === true,
+    // Ids the user deleted by hand. A merging device never removes a
+    // recommendation by merely leaving it out of its list.
+    removedIds: Array.isArray(envelope.removedIds)
+      ? envelope.removedIds.map((id) => stringValue(id).trim()).filter(Boolean)
+      : [],
     requestHash: hashVisitRecommendationsRequest({
       dossierId: normalizedDossierId,
       items,
@@ -206,6 +214,242 @@ const normalizePublishedItems = async (items, resolveWikiItem) => {
   }));
 };
 
+const itemContentKey = (item) => JSON.stringify(canonicalize({
+  id: stringValue(item?.id).trim(),
+  wikiItemId: stringValue(item?.wikiItemId).trim(),
+  customTitle: stringValue(item?.customTitle).trim(),
+  note: stringValue(item?.note),
+}));
+
+const itemId = (item) => stringValue(item?.id).trim();
+
+/** Short fingerprint of what the user authored in one recommendation. */
+export const visitRecommendationItemFingerprint = (item) => (
+  createHash('sha256').update(itemContentKey(item)).digest('hex').slice(0, 16)
+);
+
+/**
+ * Items of [loser] that would no longer exist after [winner] is kept: absent
+ * ids always, and also changed content when [includeChanged] is set.
+ */
+export const lostVisitRecommendationItems = (loser, winner, { includeChanged = false } = {}) => {
+  const winnerById = new Map(
+    (Array.isArray(winner) ? winner : []).map((item) => [itemId(item), item]),
+  );
+  return (Array.isArray(loser) ? loser : []).filter((item) => {
+    const match = winnerById.get(itemId(item));
+    if (!match) return true;
+    return includeChanged && itemContentKey(match) !== itemContentKey(item);
+  });
+};
+
+const editTimeMs = (item, nowMs) => {
+  const parsed = Date.parse(stringValue(item?.updatedAt));
+  if (!Number.isFinite(parsed)) return NaN;
+  // A device clock ahead of the server must not win every later comparison.
+  return Number.isFinite(nowMs) ? Math.min(parsed, nowMs) : parsed;
+};
+
+const commonPrefixLength = (a, b) => {
+  const max = Math.min(a.length, b.length);
+  let index = 0;
+  while (index < max && a[index] === b[index]) index += 1;
+  return index;
+};
+
+const commonSuffixLength = (a, b, limit) => {
+  let index = 0;
+  while (index < limit && a[a.length - 1 - index] === b[b.length - 1 - index]) index += 1;
+  return index;
+};
+
+/** One edit of [base] as "replace base[start, end) with [inserted]". */
+const singleEdit = (base, text) => {
+  const start = commonPrefixLength(base, text);
+  const suffix = commonSuffixLength(base, text, Math.min(base.length, text.length) - start);
+  return { start, end: base.length - suffix, inserted: text.slice(start, text.length - suffix) };
+};
+
+const joinTexts = (first, second) => (
+  !first || !second || /\s$/.test(first) || /^\s/.test(second) ? `${first}${second}` : `${first} ${second}`
+);
+
+const noteVersionLabel = (item) => {
+  const ms = Date.parse(stringValue(item?.updatedAt));
+  if (!Number.isFinite(ms)) return 'Autre version, non fusionnée';
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('fr-FR', {
+    timeZone: 'Europe/Paris', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
+  }).formatToParts(new Date(ms)).map((part) => [part.type, part.value]));
+  return `Autre version, modifiée le ${parts.day}/${parts.month}/${parts.year} à ${parts.hour}:${parts.minute}`;
+};
+
+/**
+ * Merges two versions of a free-text note so that no text leaves the note.
+ *
+ * [older] and [newer] are the two versions in edit order; [base] is the text
+ * both started from, when it is still known.
+ * - additions made at different places are both applied;
+ * - two additions at the same place are kept one after the other, in edit
+ *   order;
+ * - a passage both sides rewrote keeps the newer note, followed by the older
+ *   one under a dated heading, for the user to tidy up.
+ * Returns `{ text, mode }` with mode `same`, `combined` or `both_versions`.
+ */
+export const mergeVisitRecommendationNotes = ({ base = null, older, newer, olderItem = null }) => {
+  const first = stringValue(older);
+  const second = stringValue(newer);
+  if (first === second) return { text: second, mode: 'same' };
+  if (!first.trim()) return { text: second, mode: 'combined' };
+  if (!second.trim()) return { text: first, mode: 'combined' };
+
+  const origin = typeof base === 'string'
+    ? base
+    // Without the common ancestor, what both versions share stands in for it.
+    : (() => {
+        const start = commonPrefixLength(first, second);
+        const suffix = commonSuffixLength(first, second, Math.min(first.length, second.length) - start);
+        return `${first.slice(0, start)}${first.slice(first.length - suffix)}`;
+      })();
+  const a = singleEdit(origin, first);
+  const b = singleEdit(origin, second);
+  const [left, right] = a.start <= b.start ? [a, b] : [b, a];
+
+  if (left.end <= right.start && !(left.start === right.start && left.end === right.end)) {
+    return {
+      text: `${origin.slice(0, left.start)}${left.inserted}${origin.slice(left.end, right.start)}${right.inserted}${origin.slice(right.end)}`,
+      mode: 'combined',
+    };
+  }
+  if (a.start === b.start && a.end === b.end && a.start === a.end) {
+    // Two additions at the very same place: both stay, in edit order.
+    const inserted = a.inserted.includes(b.inserted)
+      ? a.inserted
+      : b.inserted.includes(a.inserted) ? b.inserted : joinTexts(a.inserted, b.inserted);
+    return { text: `${origin.slice(0, a.start)}${inserted}${origin.slice(a.end)}`, mode: 'combined' };
+  }
+  if (second.includes(first)) return { text: second, mode: 'combined' };
+  if (first.includes(second)) return { text: first, mode: 'combined' };
+  return {
+    text: `${second.replace(/\s+$/, '')}\n\n— ${noteVersionLabel(olderItem)} —\n${first}`,
+    mode: 'both_versions',
+  };
+};
+
+/**
+ * Merges a list published from an older revision with the list the server
+ * holds now, one recommendation at a time.
+ *
+ * [base] maps item id to its fingerprint in the revision the device started
+ * from, or is null when that revision is no longer known. With a base:
+ * - an item only one side changed takes that side's version;
+ * - an item listed in [removedIds] (deleted by hand on the device) is
+ *   removed, unless the other side changed it meanwhile (a modification is
+ *   never destroyed by a removal); an item merely absent from the device's
+ *   list is always kept;
+ * - an item both sides changed keeps the later edit (item `updatedAt`) for
+ *   its short fields, and merges the two notes (mergeVisitRecommendationNotes).
+ * Without a base nothing is ever removed, and differing items are decided by
+ * edit time. Every version that does not survive is returned in `archived`.
+ */
+export const mergeVisitRecommendationItems = ({
+  base = null, server, incoming, now, removedIds = [], seen = null,
+}) => {
+  const removed = new Set(removedIds);
+  // [seen] lists the earlier stored states of each item. A device copy that
+  // equals one of them and carries no later edit time is a screen that was not
+  // refreshed, not an edit: it must not bring the old text back.
+  const isStaleCopy = (mine, theirs, nowMs) => {
+    const past = seen instanceof Map ? seen.get(itemId(mine)) : null;
+    if (!(past instanceof Set) || !past.has(visitRecommendationItemFingerprint(mine))) return false;
+    const mineMs = editTimeMs(mine, nowMs);
+    const theirsMs = editTimeMs(theirs, nowMs);
+    return !(Number.isFinite(mineMs) && Number.isFinite(theirsMs) && mineMs > theirsMs);
+  };
+  const nowMs = Date.parse(stringValue(now));
+  const serverItems = Array.isArray(server) ? server : [];
+  const incomingItems = Array.isArray(incoming) ? incoming : [];
+  const serverById = new Map(serverItems.map((item) => [itemId(item), item]));
+  const incomingIds = new Set(incomingItems.map(itemId));
+  const baseOf = (id) => (base instanceof Map ? base.get(id) : undefined);
+  const items = [];
+  const archived = [];
+
+  for (const mine of incomingItems) {
+    const id = itemId(mine);
+    const theirs = serverById.get(id);
+    const known = baseOf(id);
+    const mineUnchanged = known !== undefined && visitRecommendationItemFingerprint(mine) === known;
+    if (!theirs) {
+      // Removed on the server while this device left it untouched: stays removed.
+      if (mineUnchanged) continue;
+      items.push(mine);
+      continue;
+    }
+    if (itemContentKey(theirs) === itemContentKey(mine)) {
+      // Same authored content: keep the stored edit times, with the library
+      // details resolved for this request.
+      items.push({
+        ...theirs,
+        wikiTitle: mine.wikiTitle,
+        wikiImageUrl: mine.wikiImageUrl,
+        wikiTag: mine.wikiTag,
+        wikiDescription: mine.wikiDescription,
+      });
+      continue;
+    }
+    if (mineUnchanged) {
+      items.push(theirs);
+      continue;
+    }
+    if (isStaleCopy(mine, theirs, nowMs)) {
+      items.push(theirs);
+      archived.push({ id, reason: 'stale_device_copy', lost: mine, kept: theirs });
+      continue;
+    }
+    if (known !== undefined && visitRecommendationItemFingerprint(theirs) === known) {
+      items.push(mine);
+      continue;
+    }
+    const mineMs = editTimeMs(mine, nowMs);
+    const theirsMs = editTimeMs(theirs, nowMs);
+    const mineWins = Number.isFinite(mineMs) && (!Number.isFinite(theirsMs) || mineMs > theirsMs);
+    const [newer, older] = mineWins ? [mine, theirs] : [theirs, mine];
+    // Short fields take the later edit; the free-text note is merged so that
+    // neither side's text leaves the note.
+    const note = mergeVisitRecommendationNotes({
+      base: base?.notes instanceof Map && base.notes.has(id) ? base.notes.get(id) : null,
+      older: older.note,
+      newer: newer.note,
+      olderItem: older,
+    });
+    const kept = note.text === stringValue(newer.note)
+      ? newer
+      : { ...newer, note: note.text, ...(Number.isFinite(nowMs) ? { updatedAt: stringValue(now) } : {}) };
+    items.push(kept);
+    const shortFieldsDiffer = itemContentKey({ ...older, note: '' }) !== itemContentKey({ ...newer, note: '' });
+    const reason = note.mode === 'same' || shortFieldsDiffer
+      ? (mineWins ? 'older_server_edit' : 'older_device_edit')
+      : (note.mode === 'both_versions' ? 'note_kept_both_versions' : 'note_combined');
+    archived.push({ id, reason, lost: older, kept });
+  }
+
+  for (const theirs of serverItems) {
+    const id = itemId(theirs);
+    if (incomingIds.has(id)) continue;
+    const known = baseOf(id);
+    if (removed.has(id) && known !== undefined && visitRecommendationItemFingerprint(theirs) === known) {
+      // The user deleted an item nobody changed meanwhile.
+      archived.push({ id, reason: 'removed', lost: theirs, kept: null });
+      continue;
+    }
+    // Merely absent from the device's list: an empty or partial local list
+    // (fresh install, list not downloaded yet) must never delete anything.
+    items.push(theirs);
+  }
+
+  return { items, archived };
+};
+
 const requireStore = (store) => {
   if (!store || typeof store.read !== 'function' || typeof store.compareAndSwap !== 'function') {
     throw new TypeError('A snapshot store with read and compareAndSwap is required');
@@ -218,17 +462,72 @@ const requireStore = (store) => {
  * compareAndSwap must atomically replace one row when its revision matches,
  * or atomically create it when expectedRevision is null. It must never emulate
  * this contract with a delete/create loop.
+ *
+ * A list built from an older revision is handled in one of three ways:
+ * - [mergeConcurrent] and a device that declares `merge: true`: the two lists
+ *   are merged one recommendation at a time (mergeVisitRecommendationItems).
+ *   The device must apply the returned list, which can differ from its own.
+ * - otherwise [preferLocal]: the incoming list replaces the stored one (the
+ *   behaviour older builds rely on);
+ * - otherwise a revision conflict.
+ * Every recommendation version that does not survive is first handed to
+ * [archive]; if archiving fails nothing is written. [history] remembers the
+ * fingerprints of recent revisions so that a merge knows what each side
+ * started from; it is optional and its failures never block a publication.
  */
 export const createVisitRecommendationsPublisher = ({
   store,
   resolveWikiItem,
   now = () => new Date().toISOString(),
   preferLocal = false,
+  mergeConcurrent = false,
+  history = null,
+  archive = null,
 }) => {
   requireStore(store);
   if (typeof resolveWikiItem !== 'function') {
     throw new TypeError('An authoritative wiki resolver is required');
   }
+  if (archive != null && typeof archive !== 'function') {
+    throw new TypeError('archive must be a function');
+  }
+
+  const archiveLost = async (entries, context) => {
+    if (!archive || entries.length === 0) return;
+    try {
+      await archive(cloneJson(entries), context);
+    } catch (cause) {
+      fail(503, 'VISIT_RECOMMENDATIONS_ARCHIVE_FAILED', { cause });
+    }
+  };
+
+  const readBase = async (dossierId, revision) => {
+    if (revision == null) return new Map();
+    try {
+      const known = await history?.read(dossierId, revision);
+      return known instanceof Map ? known : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const readSeen = async (dossierId) => {
+    try {
+      const seen = await history?.seen?.(dossierId);
+      return seen instanceof Map ? seen : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const remember = async (snapshot) => {
+    try {
+      await history?.record(snapshot.dossierId, snapshot.revision, snapshot.items);
+    } catch {
+      // The history only improves later merges; a missing entry falls back to
+      // the merge that never removes anything.
+    }
+  };
 
   return async ({ dossierId, envelope }) => {
     const mutation = validateVisitRecommendationsEnvelope({ dossierId, envelope });
@@ -236,11 +535,16 @@ export const createVisitRecommendationsPublisher = ({
       mutation.items,
       resolveWikiItem,
     );
-    for (let attempt = 0; attempt < (preferLocal ? 2 : 1); attempt++) {
+    const canMerge = mergeConcurrent && mutation.mergeAware;
+    const attempts = canMerge || preferLocal ? 2 : 1;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      const requestNow = now();
       const before = await store.read(mutation.dossierId);
 
       if (before?.lastWriteId === mutation.writeId) {
-        if (!matchesAppliedWrite(before, mutation)) {
+        // A merged write stores the merged list, whose hash differs from the
+        // request: the write id alone identifies the replay.
+        if (!matchesAppliedWrite(before, mutation) && !mutation.mergeAware) {
           fail(409, 'VISIT_RECOMMENDATIONS_WRITE_ID_REUSED', {
             observed: snapshotForClient(before),
           });
@@ -248,12 +552,68 @@ export const createVisitRecommendationsPublisher = ({
         return {
           applied: true,
           replay: true,
+          // The stored list differs from the request when the first attempt
+          // was merged: the device must apply it, exactly as the first time.
+          merged: !matchesAppliedWrite(before, mutation),
           snapshot: snapshotForClient(before),
         };
       }
 
       const currentRevision = before?.revision ?? null;
-      if (!preferLocal && currentRevision !== mutation.expectedRevision) {
+      const revisionMatches = currentRevision === mutation.expectedRevision;
+      let nextItems = publishedItems;
+      let lost;
+      let merged = false;
+      // This protection does not depend on [mergeConcurrent]: a device that
+      // applies the returned list never deletes by omission.
+      if (revisionMatches && mutation.mergeAware && before) {
+        // Same revision: the device's edits apply as they are, but only its
+        // explicit deletions remove anything.
+        const outcome = mergeVisitRecommendationItems({
+          base: new Map(before.items.map((item) => [itemId(item), visitRecommendationItemFingerprint(item)])),
+          server: before.items,
+          incoming: publishedItems,
+          now: requestNow,
+          removedIds: mutation.removedIds,
+          seen: await readSeen(mutation.dossierId),
+        });
+        nextItems = outcome.items;
+        lost = outcome.archived;
+        // The device must apply the stored list whenever it differs from what
+        // it sent: kept items it lacked, or an old copy that was not applied.
+        merged = nextItems.length !== publishedItems.length
+          || outcome.archived.some((entry) => entry.reason === 'stale_device_copy');
+      } else if (revisionMatches) {
+        lost = lostVisitRecommendationItems(before?.items, publishedItems)
+          .map((item) => ({ id: itemId(item), reason: 'removed', lost: item, kept: null }));
+      } else if (!before) {
+        // The device expected a list that no longer exists: nothing to merge.
+        if (!canMerge && !preferLocal) {
+          fail(409, 'VISIT_RECOMMENDATIONS_REVISION_CONFLICT', { observed: null });
+        }
+        lost = [];
+      } else if (canMerge) {
+        const outcome = mergeVisitRecommendationItems({
+          base: await readBase(mutation.dossierId, mutation.expectedRevision),
+          server: before.items,
+          incoming: publishedItems,
+          now: requestNow,
+          removedIds: mutation.removedIds,
+          seen: await readSeen(mutation.dossierId),
+        });
+        nextItems = outcome.items;
+        lost = outcome.archived;
+        merged = true;
+      } else if (preferLocal) {
+        const keptById = new Map(publishedItems.map((item) => [itemId(item), item]));
+        lost = lostVisitRecommendationItems(before.items, publishedItems, { includeChanged: true })
+          .map((item) => ({
+            id: itemId(item),
+            reason: keptById.has(itemId(item)) ? 'replaced_unseen' : 'removed_unseen',
+            lost: item,
+            kept: keptById.get(itemId(item)) ?? null,
+          }));
+      } else {
         fail(409, 'VISIT_RECOMMENDATIONS_REVISION_CONFLICT', {
           observed: snapshotForClient(before),
         });
@@ -263,16 +623,30 @@ export const createVisitRecommendationsPublisher = ({
         dossierId: mutation.dossierId,
         revision: mutation.writeId,
         lastWriteId: mutation.writeId,
-        requestHash: mutation.requestHash,
-        items: publishedItems,
-        updatedAt: now(),
+        // The hash is the stored list's own. A merge can keep the server's
+        // copy of a recommendation the device sent unchanged (same text,
+        // edit times written differently) without reporting a merged list:
+        // the request's hash would then not match the row, which every later
+        // read rejects as corrupt.
+        requestHash: nextItems === publishedItems
+          ? mutation.requestHash
+          : hashVisitRecommendationsRequest({ dossierId: mutation.dossierId, items: nextItems }),
+        items: nextItems,
+        updatedAt: requestNow,
       };
+
+      await archiveLost(lost, {
+        dossierId: mutation.dossierId,
+        writeId: mutation.writeId,
+        recordId: before?.recordId ?? null,
+        baseKnown: revisionMatches,
+      });
 
       let outcome;
       try {
         outcome = await store.compareAndSwap({
           dossierId: mutation.dossierId,
-          expectedRevision: preferLocal ? currentRevision : mutation.expectedRevision,
+          expectedRevision: currentRevision,
           next: cloneJson(next),
         });
       } catch (cause) {
@@ -285,9 +659,11 @@ export const createVisitRecommendationsPublisher = ({
           });
         }
         if (matchesAppliedSnapshot(observed, next)) {
+          await remember(next);
           return {
             applied: true,
             replay: true,
+            merged,
             snapshot: snapshotForClient(observed),
           };
         }
@@ -300,9 +676,11 @@ export const createVisitRecommendationsPublisher = ({
       if (outcome?.status === 'applied') {
         const observed = outcome.snapshot ?? await store.read(mutation.dossierId);
         if (matchesAppliedSnapshot(observed, next)) {
+          await remember(next);
           return {
             applied: true,
             replay: Boolean(outcome.replay),
+            merged,
             snapshot: snapshotForClient(observed),
           };
         }
@@ -313,16 +691,20 @@ export const createVisitRecommendationsPublisher = ({
 
       if (outcome?.status === 'revision_changed') {
         const observed = outcome.snapshot ?? await store.read(mutation.dossierId);
-        if (matchesAppliedWrite(observed, mutation)) {
+        if (observed?.lastWriteId === mutation.writeId
+            && (mutation.mergeAware || matchesAppliedWrite(observed, mutation))) {
           return {
             applied: true,
             replay: true,
+            merged: !matchesAppliedWrite(observed, mutation),
             snapshot: snapshotForClient(observed),
           };
         }
-        if (preferLocal && attempt === 0) continue;
-        fail(preferLocal ? 503 : 409,
-          preferLocal ? 'VISIT_RECOMMENDATIONS_COMPETING_WRITE_RETRY'
+        // Another write landed between our read and our swap: decide again
+        // against that newer state.
+        if (attempts > 1 && attempt === 0) continue;
+        fail(attempts > 1 ? 503 : 409,
+          attempts > 1 ? 'VISIT_RECOMMENDATIONS_COMPETING_WRITE_RETRY'
             : 'VISIT_RECOMMENDATIONS_REVISION_CONFLICT', {
             observed: snapshotForClient(observed),
           });
@@ -332,6 +714,77 @@ export const createVisitRecommendationsPublisher = ({
         observed: snapshotForClient(outcome?.snapshot),
       });
     }
+  };
+};
+
+/**
+ * Remembers, per dossier, the item fingerprints and note texts of the latest
+ * revisions in one small JSON file. The note texts are personal data: the
+ * caller must store the file like the database itself.
+ * `read` and `write` are injected so that the caller owns the storage.
+ */
+export const createVisitRecommendationsRevisionHistory = ({ read, write, keep = 12, keepSeen = 60 }) => {
+  if (typeof read !== 'function' || typeof write !== 'function') {
+    throw new TypeError('read and write are required');
+  }
+  const loadAll = async (dossierId) => {
+    const stored = await read(String(dossierId));
+    return {
+      revisions: Array.isArray(stored?.revisions) ? stored.revisions : [],
+      seen: isPlainObject(stored?.seen) ? stored.seen : {},
+    };
+  };
+  const load = async (dossierId) => (await loadAll(dossierId)).revisions;
+  return {
+    /**
+     * Earlier stored states of each item (fingerprints only, no text), the
+     * current one excluded: what a screen that was not refreshed would resend.
+     */
+    async seen(dossierId) {
+      const { revisions, seen } = await loadAll(dossierId);
+      const current = revisions.at(-1)?.fingerprints ?? {};
+      const past = new Map();
+      const add = (id, fingerprint) => {
+        if (typeof fingerprint !== 'string' || current[id] === fingerprint) return;
+        if (!past.has(id)) past.set(id, new Set());
+        past.get(id).add(fingerprint);
+      };
+      for (const [id, list] of Object.entries(seen)) {
+        if (Array.isArray(list)) for (const fingerprint of list) add(id, fingerprint);
+      }
+      for (const entry of revisions.slice(0, -1)) {
+        if (!isPlainObject(entry?.fingerprints)) continue;
+        for (const [id, fingerprint] of Object.entries(entry.fingerprints)) add(id, fingerprint);
+      }
+      return past;
+    },
+    async read(dossierId, revision) {
+      const entry = (await load(dossierId)).find((item) => item?.revision === revision);
+      if (!entry || !isPlainObject(entry.fingerprints)) return null;
+      const known = new Map(Object.entries(entry.fingerprints));
+      // The note texts let a later merge tell what each side added.
+      if (isPlainObject(entry.notes)) known.notes = new Map(Object.entries(entry.notes));
+      return known;
+    },
+    async record(dossierId, revision, items) {
+      if (!revision || !Array.isArray(items)) return;
+      const { revisions, seen } = await loadAll(dossierId);
+      if (revisions.some((item) => item?.revision === revision)) return;
+      for (const item of items) {
+        const id = itemId(item);
+        const fingerprint = visitRecommendationItemFingerprint(item);
+        const list = Array.isArray(seen[id]) ? seen[id].filter((value) => value !== fingerprint) : [];
+        seen[id] = [...list, fingerprint].slice(-keepSeen);
+      }
+      revisions.push({
+        revision,
+        fingerprints: Object.fromEntries(
+          items.map((item) => [itemId(item), visitRecommendationItemFingerprint(item)]),
+        ),
+        notes: Object.fromEntries(items.map((item) => [itemId(item), stringValue(item?.note)])),
+      });
+      await write(String(dossierId), { revisions: revisions.slice(-keep), seen });
+    },
   };
 };
 
