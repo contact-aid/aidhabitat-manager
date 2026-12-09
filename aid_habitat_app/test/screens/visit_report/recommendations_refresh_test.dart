@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:aid_habitat_app/models/types.dart';
 import 'package:aid_habitat_app/screens/visit_report/recommendations_tab.dart';
 import 'package:aid_habitat_app/services/dossier_repository.dart';
+import 'package:aid_habitat_app/services/visit_recommendations_publication.dart';
 import 'package:aid_habitat_app/services/wiki_repository.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -41,6 +42,7 @@ class _Repository extends Fake implements DossierRepository {
     String id,
     List<VisitRecommendationItem> value, {
     bool forceSync = false,
+    Set<String> removedIds = const <String>{},
   }) async {
     if (forceSync) forcedSaves++;
     if (failSave) throw StateError("Synthetic save failure");
@@ -174,6 +176,46 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(DragTarget<String>), findsNWidgets(7));
     expect(find.text('Edited after refresh'), findsOneWidget);
+  });
+
+  testWidgets('the screen reloads as soon as the server list is stored, so the '
+      'next edit cannot re-save the older text', (tester) async {
+    final repository = _Repository();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: RecommendationsTab(
+            dossier: _Dossier(),
+            repository: repository,
+            wikiRepository: _WikiRepository(),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Original description 0'), findsOneWidget);
+
+    // The dossier refresh stores the list corrected elsewhere. No
+    // all-dossiers reload follows (it is slow, or it failed).
+    repository.items = [
+      repository.items[0].copyWith(note: 'Corrected on the server'),
+      ...repository.items.skip(1),
+    ];
+    VisitRecommendationsMergeTracker.instance.notifyRemoteList(
+      'synthetic-dossier',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Corrected on the server'), findsOneWidget);
+    expect(find.text('Original description 0'), findsNothing);
+
+    // The ergo then edits another card: the correction stays in the save.
+    final description = find.byWidgetPredicate(
+      (w) => w is TextField && w.maxLines == null && w.minLines == 2,
+    );
+    await tester.enterText(description.at(1), 'Edited second card');
+    await tester.pumpAndSettle(const Duration(seconds: 1));
+    expect(repository.items[0].note, 'Corrected on the server');
+    expect(repository.items[1].note, 'Edited second card');
   });
 
   testWidgets('refresh waits for a pending description save', (tester) async {

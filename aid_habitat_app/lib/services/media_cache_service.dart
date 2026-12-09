@@ -15,6 +15,7 @@ import 'local_database.dart';
 import 'native_file_protection.dart';
 import 'offline_vault.dart';
 import 'url_resolver.dart';
+import 'app_error_log.dart';
 
 /// Downloads remote images once and persists them to the app's documents
 /// directory so they keep working fully offline after the first visit.
@@ -266,7 +267,9 @@ class MediaCacheService {
     final dir = await _getCacheDir();
     try {
       await dir.delete(recursive: true);
-    } catch (_) {}
+    } catch (error, stack) {
+      logSwallowedError('media_cache_service.clear', error, stack);
+    }
     _cacheDir = null;
   }
 
@@ -441,7 +444,9 @@ class MediaCacheService {
           body = response.body.length > 240
               ? '${response.body.substring(0, 240)}…'
               : response.body;
-        } catch (_) {}
+        } catch (error, stack) {
+          logSwallowedError('media_cache_service.diagnose', error, stack);
+        }
       }
       return MediaFetchDiagnosis(
         statusCode: response.statusCode,

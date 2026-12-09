@@ -14,6 +14,7 @@ import '../models/types.dart';
 import '../services/references_service.dart';
 import '../services/visit_date_time.dart';
 import '../services/dossier_workflow.dart';
+import '../services/app_error_log.dart';
 
 typedef _DossierBucket = DossierBucket;
 
@@ -316,7 +317,9 @@ class _DossiersListScreenState extends State<DossiersListScreen> {
       try {
         final dt = DateTime.parse(d.createdAt);
         if (dt.year == now.year && dt.month == now.month) count++;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('dossiers_list_screen._primaryGir', error, stack);
+      }
     }
     return count;
   }

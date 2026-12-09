@@ -20,6 +20,7 @@ import 'screens/database_unavailable_screen.dart';
 import 'screens/main_screen.dart';
 import 'screens/note_window_screen.dart';
 import 'services/app_config.dart';
+import 'services/app_error_log.dart';
 import 'services/app_orientation_policy.dart';
 import 'services/auth_service.dart';
 import 'services/connectivity_service.dart';
@@ -56,6 +57,12 @@ Future<void> main(List<String> args) async {
   // `true` pour signaler que l'erreur a été « handled » et ne doit pas
   // remonter au navigateur en uncaught.
   FlutterError.onError = (FlutterErrorDetails details) {
+    // Journal local (Mon compte > Journal des erreurs), aussi en release.
+    AppErrorLog.instance.record(
+      'flutter${details.library == null ? '' : ':${details.library}'}',
+      details.exception,
+      details.stack,
+    );
     if (kDebugMode) {
       debugPrint('[flutter-error] ${details.exception}');
       if (details.library != null) debugPrint('  library: ${details.library}');
@@ -66,6 +73,7 @@ Future<void> main(List<String> args) async {
     }
   };
   PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
+    AppErrorLog.instance.record('async', error, stack);
     if (kDebugMode) {
       // ignore: avoid_print
       print('[async-error] $error');

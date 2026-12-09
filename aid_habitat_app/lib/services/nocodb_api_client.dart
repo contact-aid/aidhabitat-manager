@@ -8,10 +8,13 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:flutter/foundation.dart' show kIsWeb;
 
+import '../models/sync_archive_entry.dart';
 import '../models/types.dart';
 import 'app_config.dart';
+import 'server_clock.dart';
 import 'document_repository.dart' show InlineDocumentBytes, InlineDocumentOrder;
 import 'note_repository.dart' show InlinePlanBytes;
+import 'app_error_log.dart';
 
 class NotePageReadException implements Exception {
   const NotePageReadException(this.statusCode);
@@ -190,7 +193,9 @@ String _noteDiagnosticSuffix(http.Response response) {
       requestId = body['requestId']?.toString();
       code = body['error']?.toString();
     }
-  } catch (_) {}
+  } catch (error, stack) {
+    logSwallowedError('nocodb_api_client._noteDiagnosticSuffix', error, stack);
+  }
   requestId ??= response.headers['x-request-id'];
   final safeRequest =
       requestId != null && RegExp(r'^[a-fA-F0-9-]{36}$').hasMatch(requestId);
@@ -199,12 +204,38 @@ String _noteDiagnosticSuffix(http.Response response) {
   return '${safeCode ? ' code=$code' : ''}${safeRequest ? ' requestId=$requestId' : ''}';
 }
 
+/// True quand la réponse ne vient manifestement pas de l'API : une page
+/// HTML (portail captif d'un Wi-Fi public, page d'erreur d'un proxy) ou
+/// une redirection vers un autre site. L'API ne renvoie jamais de HTML
+/// et ne redirige jamais ses routes.
+bool isForeignNetworkResponse(http.Response response) {
+  final status = response.statusCode;
+  if (status >= 300 && status < 400) return true;
+  final contentType = (response.headers['content-type'] ?? '').toLowerCase();
+  if (contentType.contains('text/html')) return true;
+  final head = response.body.trimLeft();
+  final prefix = head.length > 64 ? head.substring(0, 64) : head;
+  final lower = prefix.toLowerCase();
+  return lower.startsWith('<!doctype html') || lower.startsWith('<html');
+}
+
 Future<http.Response> _runWithTransientGuard(
   String context,
   Future<http.Response> Function() request,
 ) async {
   try {
     final response = await request();
+    if (isForeignNetworkResponse(response)) {
+      // Réseau Wi-Fi qui vient de revenir : un portail captif (hôtel,
+      // mairie, hôpital) ou un proxy répond à la place de l'API par une
+      // page HTML ou une redirection. Ce n'est pas un refus du serveur :
+      // l'opération reste en file et repart au prochain cycle, sans
+      // bandeau rouge.
+      throw TransientRemoteException(
+        '$context network error: réponse hors API (${response.statusCode})',
+        statusCode: response.statusCode,
+      );
+    }
     if (response.statusCode >= 500) {
       throw TransientRemoteException(
         '$context failed (${response.statusCode})'
@@ -634,7 +665,9 @@ class NocodbApiClient {
       try {
         final body = jsonDecode(response.body) as Map<String, dynamic>;
         remoteData = body;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.updateDossier', error, stack);
+      }
       throw ConflictException(
         'Conflit de modification sur le dossier $dossierId',
         remoteData: remoteData,
@@ -704,7 +737,9 @@ class NocodbApiClient {
       Map<String, dynamic>? remoteData;
       try {
         remoteData = jsonDecode(response.body) as Map<String, dynamic>;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.updateBeneficiary', error, stack);
+      }
       throw ConflictException(
         'Conflit de modification sur le bénéficiaire $patientId',
         remoteData: remoteData,
@@ -762,7 +797,9 @@ class NocodbApiClient {
       Map<String, dynamic>? remoteData;
       try {
         remoteData = jsonDecode(response.body) as Map<String, dynamic>;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.updateLogement', error, stack);
+      }
       throw ConflictException(
         'Conflit de modification sur le logement du bénéficiaire $beneficiaryId',
         remoteData: remoteData,
@@ -822,7 +859,9 @@ class NocodbApiClient {
       Map<String, dynamic>? remoteData;
       try {
         remoteData = (jsonDecode(response.body) as Map).cast<String, dynamic>();
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.updateContext', error, stack);
+      }
       throw ConflictException(
         'Le contexte de vie doit etre compare.',
         remoteData: remoteData,
@@ -896,7 +935,9 @@ class NocodbApiClient {
       Map<String, dynamic>? remoteData;
       try {
         remoteData = jsonDecode(response.body) as Map<String, dynamic>;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.updateMesures', error, stack);
+      }
       throw ConflictException(
         'Conflit mesures pour le dossier $dossierId',
         remoteData: remoteData,
@@ -947,7 +988,9 @@ class NocodbApiClient {
       Map<String, dynamic>? remoteData;
       try {
         remoteData = jsonDecode(response.body) as Map<String, dynamic>;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.updateObservations', error, stack);
+      }
       throw ConflictException(
         'Conflit observations pour le dossier $dossierId',
         remoteData: remoteData,
@@ -1051,12 +1094,14 @@ class NocodbApiClient {
       };
     }
 
+    final requestStartedAt = DateTime.now();
     final response = await _client
         .get(
           Uri.parse('$_baseUrl/api/visit-recommendations/$dossierId'),
           headers: _headers,
         )
         .timeout(_defaultTimeout);
+    final responseReceivedAt = DateTime.now();
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw Exception(
@@ -1068,6 +1113,11 @@ class NocodbApiClient {
       throw Exception('Unexpected visit recommendations payload');
     }
     final data = (payload['data'] as Map?)?.cast<String, dynamic>() ?? const {};
+    ServerClock.instance.recordSample(
+      serverTimeIso: data['serverTime']?.toString(),
+      requestStartedAt: requestStartedAt,
+      responseReceivedAt: responseReceivedAt,
+    );
     final items = (data['items'] as List?) ?? const [];
     return <String, dynamic>{
       ...data,
@@ -1123,7 +1173,9 @@ class NocodbApiClient {
       Map<String, dynamic>? remoteData;
       try {
         remoteData = jsonDecode(response.body) as Map<String, dynamic>;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.updateDiagnosticSanitaires', error, stack);
+      }
       throw ConflictException(
         'Conflit diagnostic sanitaires pour le dossier $dossierId',
         remoteData: remoteData,
@@ -1147,7 +1199,9 @@ class NocodbApiClient {
       final data = body is Map ? body['data'] : null;
       final value = data is Map ? data['updatedAt'] : null;
       if (value is String && _isChildTimestamp(value)) return value;
-    } catch (_) {}
+    } catch (error, stack) {
+      logSwallowedError('nocodb_api_client._childUpdatedAt', error, stack);
+    }
     if (guarded) {
       throw TransientRemoteException(
         'Child write unconfirmed: missing valid updatedAt in acknowledgement',
@@ -1189,6 +1243,7 @@ class NocodbApiClient {
     }
     // Wrappé dans `_runWithTransientGuard` (cf. updateDossier) — les
     // ClientException "Load failed" iPad sont reclassées en transitoires.
+    final requestStartedAt = DateTime.now();
     final response = await _runWithTransientGuard(
       'Remote visit recommendations update',
       () => _client
@@ -1199,11 +1254,28 @@ class NocodbApiClient {
           )
           .timeout(const Duration(seconds: 60)),
     );
+    final responseReceivedAt = DateTime.now();
+    try {
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map) {
+        final data = decoded['data'];
+        ServerClock.instance.recordSample(
+          serverTimeIso: (data is Map ? data['serverTime'] : null)?.toString() ??
+              decoded['serverTime']?.toString(),
+          requestStartedAt: requestStartedAt,
+          responseReceivedAt: responseReceivedAt,
+        );
+      }
+    } catch (error, stack) {
+      logSwallowedError('nocodb_api_client.serverClockSample', error, stack);
+    }
     if (response.statusCode == 409 || response.statusCode == 428) {
       Map<String, dynamic>? remoteData;
       try {
         remoteData = jsonDecode(response.body) as Map<String, dynamic>;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.updateVisitRecommendations', error, stack);
+      }
       throw ConflictException(
         'Conflit préconisations pour le dossier $dossierId',
         remoteData: remoteData,
@@ -1835,7 +1907,9 @@ class NocodbApiClient {
       Map<String, dynamic>? remoteData;
       try {
         remoteData = jsonDecode(response.body) as Map<String, dynamic>;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.upsertNotePage', error, stack);
+      }
       throw ConflictException(
         'Conflit de note pour $tabKey, page $pageNumber '
         '(${response.statusCode})${_noteDiagnosticSuffix(response)}',
@@ -1947,7 +2021,9 @@ class NocodbApiClient {
     if (statsHeader != null && statsHeader.isNotEmpty) {
       try {
         stats = jsonDecode(statsHeader) as Map<String, dynamic>;
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('nocodb_api_client.upsertNotePage', error, stack);
+      }
     }
     // Si le serveur a sauvegardé le PDF directement dans NocoDB
     // (header `X-Saved-Doc-Uuid`), on récupère son UUID. Permet à
@@ -2803,6 +2879,61 @@ class NocodbApiClient {
     if (response.statusCode != 204 && response.statusCode != 404) {
       throw Exception('Suppression impossible (${response.statusCode})');
     }
+  }
+
+  /// Valeurs archivées par le serveur avant écrasement (admin seulement).
+  /// Lève une exception lisible si l'archive n'est pas encore en service.
+  Future<List<SyncArchiveEntry>> fetchSyncArchive({int limit = 200}) async {
+    final response = await _client
+        .get(
+          Uri.parse('$_baseUrl/api/admin/sync-archive?limit=$limit'),
+          headers: _headers,
+        )
+        .timeout(_defaultTimeout);
+    if (response.statusCode == 503) {
+      throw Exception("L'archive n'est pas encore en service sur le serveur.");
+    }
+    if (response.statusCode == 403) {
+      throw Exception('Réservé aux administrateurs.');
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw Exception('Archive indisponible (${response.statusCode})');
+    }
+    final payload = jsonDecode(response.body) as Map<String, dynamic>;
+    final data = (payload['data'] as Map?)?.cast<String, dynamic>() ?? const {};
+    return ((data['entries'] as List?) ?? const [])
+        .whereType<Map>()
+        .map((item) => SyncArchiveEntry.fromJson(item.cast<String, dynamic>()))
+        .toList();
+  }
+
+  /// Remet en place une valeur archivée. Le serveur archive d'abord la
+  /// valeur qu'il remplace, la restauration reste donc réversible.
+  Future<void> restoreSyncArchiveEntry(String entryId) async {
+    final response = await _client
+        .post(
+          Uri.parse(
+            '$_baseUrl/api/admin/sync-archive/${_pathSegment(entryId)}/restore',
+          ),
+          headers: _headers,
+        )
+        .timeout(_defaultTimeout);
+    if (response.statusCode >= 200 && response.statusCode < 300) return;
+    final code = (() {
+      try {
+        return (jsonDecode(response.body) as Map)['error']?.toString();
+      } catch (_) {
+        return null;
+      }
+    })();
+    throw Exception(switch (code) {
+      'SYNC_ARCHIVE_ALREADY_RESTORED' => 'Cette valeur a déjà été restaurée.',
+      'SYNC_ARCHIVE_RESTORE_RETRY' =>
+        'La fiche vient de changer. Actualisez la liste puis réessayez.',
+      'SYNC_ARCHIVE_DISABLED' ||
+      'SYNC_ARCHIVE_UNAVAILABLE' => "L'archive n'est pas disponible pour le moment.",
+      _ => 'Restauration impossible (${response.statusCode}).',
+    });
   }
 
   Future<List<AdminAccessMember>> fetchAdminAccessMembers() async {

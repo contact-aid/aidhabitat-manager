@@ -28,6 +28,7 @@ import '../services/sync_engine.dart';
 import '../services/local_database.dart';
 import 'sync_ownership_review_screen.dart';
 import 'conflict_resolution_screen.dart';
+import '../services/pending_saves.dart';
 
 class MainScreen extends StatefulWidget {
   const MainScreen({
@@ -153,6 +154,14 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     // Au retour foreground après un détour background, un pull immédiat
     // est aussi déclenché côté SyncEngine pour rattraper d'éventuelles
     // modifs distantes manquées (cf. setAppLifecycleState).
+    // Quitter l'app (accueil, appel, verrouillage) laisse iOS la suspendre
+    // puis la fermer : on écrit tout de suite les saisies encore dans leur
+    // délai de debounce, sinon la dernière frappe serait perdue.
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      unawaited(PendingSaves.flushAll());
+    }
     _syncEngine.setAppLifecycleState(state);
   }
 

@@ -25,6 +25,8 @@ import 'confirmation_dialog.dart';
 import 'notes_canvas_painters.dart';
 import 'soft_transitions.dart';
 import 'voice_dictation_button.dart';
+import '../services/pending_saves.dart';
+import '../services/app_error_log.dart';
 
 // Re-export des enums déplacés dans `notes_canvas_painters.dart` pour
 // préserver l'API publique consommée par `note_window_screen`,
@@ -667,6 +669,12 @@ class _NotesWidgetState extends State<NotesWidget> {
   void initState() {
     super.initState();
     VisitReportEdits.register(this, () => widget.patientId, _flushForReport);
+    PendingSaves.register(this, () async {
+      if (!widget.autoSaveToService) return;
+      if (!(_autoSaveDebounce?.isActive ?? false)) return;
+      _autoSaveDebounce?.cancel();
+      await _autoSavePersist();
+    });
     _currentPage = widget.currentPage;
     _totalPages = math.max(1, widget.totalPages);
     _textController = TextEditingController(text: widget.initialText);
@@ -932,6 +940,7 @@ class _NotesWidgetState extends State<NotesWidget> {
   @override
   void dispose() {
     VisitReportEdits.unregister(this);
+    PendingSaves.unregister(this);
     final shouldFlushDirtyDraft =
         _isDirty && !_isSaving && widget.autoSaveToService;
     final disposePatientId = widget.patientId;
@@ -1405,7 +1414,9 @@ class _NotesWidgetState extends State<NotesWidget> {
                 (widget.tabKey == 'Accessibilité-Notes' &&
                     data.containsKey('text') &&
                     data['deleted'] != true));
-      } catch (_) {}
+      } catch (error, stack) {
+        logSwallowedError('notes_widget._applyJson', error, stack);
+      }
     }
     if (json == null || json.isEmpty) {
       _pageStrokes[page] = <Stroke>[];
@@ -2216,8 +2227,20 @@ class _NotesWidgetState extends State<NotesWidget> {
   // Pagination
   // ---------------------------------------------------------------------------
 
-  void _switchPage(int page) {
+  Future<void> _switchPage(int page) async {
     if (page < 0 || page >= _totalPages || page == _currentPage) return;
+    if (_isSaving) return;
+    // A Pencil stroke is normally flushed after 300 ms. Persist the departing
+    // page before clearing its dirty flag or changing the active page; otherwise
+    // a quick navigation followed by closing the panel loses that draft.
+    if (_activeStroke != null) _commitActiveStroke();
+    if (_isDirty && (widget.autoSaveToService || widget.onSave != null)) {
+      _autoSaveDebounce?.cancel();
+      _drawingDirtyFlushTimer?.cancel();
+      await _handleSavePressed();
+      if (!mounted || _isDirty) return;
+    }
+    if (!mounted || page >= _totalPages) return;
     setState(() {
       _isVoiceDictating = false;
       _currentPage = page;
@@ -2277,7 +2300,7 @@ class _NotesWidgetState extends State<NotesWidget> {
     // Persiste la nouvelle page côté serveur (JSON vide) — SyncEngine déclenche
     // la sync remote si le réseau est disponible.
     await _persistPage(newPageIndex);
-    _switchPage(newPageIndex);
+    await _switchPage(newPageIndex);
   }
 
   Future<void> _deletePage() async {
@@ -2389,10 +2412,17 @@ class _NotesWidgetState extends State<NotesWidget> {
 
   Future<void> _persistSharedTextAcrossPages() async {
     final text = _textController.text;
-    for (var page = 0; page < _totalPages; page++) {
+    // The panel can close during the first SQLite write. Capture and enqueue
+    // the active drawing first, before updating text on the other pages.
+    final currentPage = _currentPage;
+    for (final page in [
+      currentPage,
+      for (var page = 0; page < _totalPages; page++)
+        if (page != currentPage) page,
+    ]) {
       if (!mounted) return;
       _pageTexts[page] = text;
-      if (page == _currentPage) {
+      if (page == currentPage) {
         await _saveNoteDrawingJson(
           patientId: widget.patientId,
           tabKey: widget.tabKey,

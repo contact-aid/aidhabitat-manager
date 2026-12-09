@@ -4,8 +4,8 @@ import 'package:flutter/services.dart';
 
 /// App'Ergo works in landscape on iPad, whatever the system rotation lock says.
 ///
-/// Portrait stays declared in Info.plist on purpose: iOS could not rotate the
-/// native scanner otherwise. Only the Flutter screens are restricted here, so
+/// Portrait stays declared in Info.plist on purpose: the native scanner follows
+/// the device in every orientation. Only the Flutter screens are restricted here, so
 /// leaving the scanner brings the iPad back to landscape on its own.
 Future<void> applyAppOrientationPolicy() async {
   if (kIsWeb || defaultTargetPlatform != TargetPlatform.iOS) return;

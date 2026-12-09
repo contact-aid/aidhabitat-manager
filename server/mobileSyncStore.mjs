@@ -7,6 +7,9 @@ import { gzipSync, gunzipSync } from 'node:zlib';
 import { createKeyedSerialExecutor } from './keyedSerialExecutor.mjs';
 
 import { callNocoTool, requestConditionalNocodbRest } from './nocodbMcpClient.mjs';
+import { createGoogleDriveClientFromEnv } from './googleDrive.mjs';
+import { createDriveFolderResolver } from './driveFolders.mjs';
+import { createDriveOffloader, DRIVE_DOCUMENT_FIELDS, hasDriveColumns, isDriveOffloadEnabled, summarizeOffloadResults } from './driveOffload.mjs';
 import { notePageReadFields } from './notePageFields.mjs';
 import { isIndependentNote, stampNoteInitialization, readNoteDrawing } from './independentNotes.mjs';
 
@@ -132,6 +135,7 @@ const REQUIRE_NOCODB_ON_SERVERLESS = String(
 ).trim() === '1';
 
 const MAX_NOCODB_LONG_TEXT_LENGTH = 100000;
+const DRIVE_OFFLOAD_DELAY_MS = 15_000;
 const DOCUMENT_CONTENT_CHUNK_SIZE = 95000;
 
 const previewDataUrlForStorage = (previewDataUrl) => {
@@ -614,6 +618,9 @@ const buildDocumentPayload = (document, absoluteUrl, mode) => {
     updatedAt: document.updatedAt,
     remotePath: contentPath,
     publicUrl: absoluteUrl(contentPath),
+    // Lien Google Drive une fois le fichier rangé dans le dossier du client.
+    // La prévisualisation de l'app continue de passer par publicUrl.
+    ...(document.driveUrl ? { driveUrl: stringValue(document.driveUrl) } : {}),
   };
 };
 
@@ -964,10 +971,72 @@ const defaultStoreIO = { queryAll, createRecord, updateRecord, deleteRecord,
 // Process-local protection only. Multiple writers need a distributed uniqueness gate.
 const serializeNoteWrite = createKeyedSerialExecutor();
 const serializeMandateImport = createKeyedSerialExecutor();
+// Google Drive : créé à la demande depuis les variables d'environnement.
+// Sans identifiants Google, `drive` vaut null et rien ne change.
+let defaultDriveDeps;
+export const getDefaultDriveDeps = () => {
+  if (defaultDriveDeps !== undefined) return defaultDriveDeps;
+  try {
+    const drive = createGoogleDriveClientFromEnv(process.env);
+    defaultDriveDeps = drive ? {
+      drive,
+      resolveFolders: process.env.AIRTABLE_TOKEN
+        ? createDriveFolderResolver({ token: process.env.AIRTABLE_TOKEN })
+        : async () => null,
+    } : null;
+  } catch (error) {
+    console.error('[drive] configuration Google Drive invalide :', error?.message || error);
+    defaultDriveDeps = null;
+  }
+  return defaultDriveDeps;
+};
+
 export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, documentChunksTableId,
-  notePagesTableId, preferLocal = false, io = defaultStoreIO }) => {
+  notePagesTableId, preferLocal = false, io = defaultStoreIO, driveDeps = getDefaultDriveDeps() }) => {
   const { queryAll, createRecord, updateRecord, deleteRecord,
     callNocoTool, requestConditionalNocodbRest } = io;
+  let documentFieldNamesPromise = null;
+  const getDocumentFieldNames = async () => {
+    if (!documentFieldNamesPromise) {
+      documentFieldNamesPromise = callNocoTool('getTableSchema', { tableId: String(documentsTableId) })
+        .then((schema) => new Set(asArray(schema?.fields).map((entry) => stringValue(entry?.title)).filter(Boolean)))
+        .catch(() => { documentFieldNamesPromise = null; return new Set(); });
+    }
+    return documentFieldNamesPromise;
+  };
+  const driveColumnsReady = async () => Boolean(driveDeps) && hasDriveColumns(await getDocumentFieldNames());
+  // Ajoute à mobile_documents les colonnes drive_* manquantes (ajout seul,
+  // aucune donnée modifiée). Appelé uniquement quand la copie Drive est
+  // activée (DRIVE_OFFLOAD_ENABLED), une fois par démarrage.
+  let ensureDriveColumnsPromise = null;
+  const ensureDriveColumns = () => {
+    if (!ensureDriveColumnsPromise) {
+      ensureDriveColumnsPromise = (async () => {
+        const existing = await getDocumentFieldNames();
+        if (existing.size === 0) throw new Error('Schéma mobile_documents illisible');
+        const missing = DRIVE_DOCUMENT_FIELDS.filter(([name]) => !existing.has(name));
+        for (const [name, uidt] of missing) {
+          await requestConditionalNocodbRest({
+            method: 'POST',
+            path: `/api/v2/meta/tables/${encodeURIComponent(String(documentsTableId))}/columns`,
+            body: { title: name, column_name: name, uidt },
+          });
+          console.info(`[drive] colonne ${name} ajoutée à mobile_documents`);
+        }
+        documentFieldNamesPromise = null;
+        return missing.map(([name]) => name);
+      })().catch((error) => {
+        ensureDriveColumnsPromise = null;
+        documentFieldNamesPromise = null;
+        throw error;
+      });
+    }
+    return ensureDriveColumnsPromise;
+  };
+  const driveOffloader = driveDeps ? createDriveOffloader({
+    queryAll, updateRecord, deleteRecord, documentsTableId, documentChunksTableId,
+    drive: driveDeps.drive, resolveFolders: driveDeps.resolveFolders, getDocumentFieldNames,
+  }) : null;
   const noteContent = createNoteContentStore({ tableId: documentChunksTableId,
     queryAll, createRecord, inlineEncode: compressDrawingForStorage, inlineDecode: decompressDrawingForRead });
   const readContent = (record, kind, maxBytes) => noteContent.read(field(record, kind), noteContentOwner({
@@ -1228,8 +1297,10 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
       clauses.push(`(dossier_id,eq,${JSON.stringify(String(filters.dossierId))})`);
     }
 
+    const withDrive = await driveColumnsReady();
     const records = await queryAll(documentsTableId, {
-      fields: ['uuid_source', 'beneficiaire_id', 'dossier_id', 'beneficiaire_prenom', 'beneficiaire_nom', 'beneficiaire_nom_complet', 'dossier_libelle', 'titre', 'nom_fichier', 'mime_type', 'tags_json', 'contenu_base64', 'created_at', 'updated_at', 'client_document_id'],
+      fields: ['uuid_source', 'beneficiaire_id', 'dossier_id', 'beneficiaire_prenom', 'beneficiaire_nom', 'beneficiaire_nom_complet', 'dossier_libelle', 'titre', 'nom_fichier', 'mime_type', 'tags_json', 'contenu_base64', 'created_at', 'updated_at', 'client_document_id',
+        ...(withDrive ? ['drive_url'] : [])],
       where: clauses.join('~and'),
     });
 
@@ -1258,6 +1329,7 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
           tags,
           createdAt,
           updatedAt,
+          driveUrl: withDrive ? stringValue(field(record, 'drive_url')) : '',
         };
       })
       .sort((a, b) => new Date(b.updatedAt || b.createdAt || 0).getTime() - new Date(a.updatedAt || a.createdAt || 0).getTime())
@@ -1404,6 +1476,9 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
           tags_json: JSON.stringify(resolvedTags),
           contenu_base64: storedInlineContent,
           ...(isReport ? { created_at: now } : {}),
+          // Nouveau contenu : l'ancien lien Drive ne correspond plus.
+          ...(await driveColumnsReady()
+            ? { drive_file_id: '', drive_url: '', drive_md5: '', drive_synced_at: null } : {}),
           updated_at: now,
         });
       } catch (error) {
@@ -1995,8 +2070,10 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
 
   async getDocumentContent(documentId) {
     if (isNoteChunkKey(documentId)) return null;
+    const withDrive = await driveColumnsReady();
     const record = latestRecord(await queryAll(documentsTableId, {
-      fields: ['uuid_source', 'beneficiaire_id', 'nom_fichier', 'mime_type', 'contenu_base64'],
+      fields: ['uuid_source', 'beneficiaire_id', 'nom_fichier', 'mime_type', 'contenu_base64',
+        ...(withDrive ? ['drive_file_id'] : [])],
       where: `(uuid_source,eq,${JSON.stringify(String(documentId))})`,
     }));
 
@@ -2010,6 +2087,11 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
       : (await listDocumentChunks(documentChunksTableId, stringValue(field(record, 'uuid_source') || documentId)))
         .map((chunk) => stringValue(field(chunk, 'chunk_base64')))
         .join('');
+    // Plus de copie sur le serveur : le fichier est dans le Drive du dossier.
+    const driveFileId = withDrive ? stringValue(field(record, 'drive_file_id')) : '';
+    const buffer = !chunkedContent && driveFileId
+      ? await driveDeps.drive.downloadFile(driveFileId)
+      : Buffer.from(chunkedContent, 'base64');
 
     return {
       patientId: stringValue(field(record, 'beneficiaire_id')),
@@ -2018,7 +2100,7 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
         stringValue(field(record, 'mime_type')),
         stringValue(field(record, 'nom_fichier')),
       ),
-      buffer: Buffer.from(chunkedContent, 'base64'),
+      buffer,
     };
   },
   };
@@ -2027,11 +2109,38 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
     payload.scopeId || payload.dossierId || payload.patientId,
     payload.tabKey, payload.subTabKey || '',
   ]);
+  // Envoi vers Drive en tâche de fond, après coup : l'enregistrement de
+  // l'ergo ne dépend jamais de Google. Un échec laisse le fichier dans
+  // NocoDB ; le script tools/offload-documents-to-drive.mjs reprendra.
+  const driveInFlight = new Set();
+  const scheduleDriveOffload = (document) => {
+    const uuid = stringValue(document?.id);
+    if (!driveOffloader || !isDriveOffloadEnabled() || !uuid || driveInFlight.has(uuid)) return;
+    driveInFlight.add(uuid);
+    setTimeout(() => {
+      ensureDriveColumns()
+        .then(() => driveOffloader.offloadDocument(uuid))
+        .then((result) => {
+          if (!['offloaded', 'copied', 'linked_existing', 'already', 'no_folder', 'skipped_mandat'].includes(result.status)) {
+            console.warn(`[drive] document ${uuid} non envoyé : ${result.status}`);
+          }
+        })
+        .catch((error) => console.warn(`[drive] envoi ${uuid} échoué, copie serveur conservée :`, error?.message || error))
+        .finally(() => driveInFlight.delete(uuid));
+    }, DRIVE_OFFLOAD_DELAY_MS).unref?.();
+  };
+  const upsertDocumentWithDrive = async (payload) => {
+    const document = await adapter.upsertDocument(payload);
+    scheduleDriveOffload(document);
+    return document;
+  };
   return { ...adapter,
+    driveOffloader,
+    ensureDriveColumns,
     upsertDocument: (payload) => stringValue(payload.documentLocalId).startsWith('doc_mandat_')
       ? serializeMandateImport(JSON.stringify([documentsTableId, payload.patientId, payload.documentLocalId]),
         () => adapter.upsertDocument(payload))
-      : adapter.upsertDocument(payload),
+      : upsertDocumentWithDrive(payload),
     // Share the lock with page-number allocation, including a page created
     // between a missing-page GET and an upsert. No destructive deduplication.
     upsertNotePage: (payload) => serializeNoteWrite(noteGroupKey(payload), () => adapter.upsertNotePage(payload)),
@@ -2041,6 +2150,8 @@ export const createNocodbStoreAdapter = ({ absoluteUrl, documentsTableId, docume
 
 export const createMobileSyncStore = ({ absoluteUrl, preferLocal = false }) => {
   let adapterPromise;
+  const driveBackfill = { running: false, startedAt: null, finishedAt: null, processed: 0,
+    total: null, byStatus: {}, bytes: 0, errors: [] };
 
   const getAdapter = async ({ forceRefresh = false } = {}) => {
     if (!adapterPromise || forceRefresh) {
@@ -2337,6 +2448,57 @@ export const createMobileSyncStore = ({ absoluteUrl, preferLocal = false }) => {
     async getDocumentContent(documentId) {
       const adapter = await getAdapter();
       return adapter.getDocumentContent(documentId);
+    },
+
+    /** Outil de ménage (tools/offload-documents-to-drive.mjs). */
+    async getDriveOffloader() {
+      const adapter = await getAdapter();
+      return adapter.driveOffloader || null;
+    },
+
+    /**
+     * Copie en tâche de fond vers Drive des fichiers déjà présents avant
+     * l'activation (phase parallèle : rien n'est effacé du serveur).
+     */
+    startDriveBackfill({ pauseMs = 400 } = {}) {
+      if (driveBackfill.running) return driveBackfill;
+      Object.assign(driveBackfill, {
+        running: true, startedAt: new Date().toISOString(), finishedAt: null,
+        processed: 0, total: null, byStatus: {}, bytes: 0, errors: [],
+      });
+      (async () => {
+        const adapter = await getAdapter();
+        if (!adapter.driveOffloader) throw new Error('Google Drive non configuré');
+        await adapter.ensureDriveColumns();
+        const report = await adapter.driveOffloader.sweep({
+          dryRun: false,
+          purge: false,
+          pauseMs,
+          onResult: (result) => {
+            driveBackfill.processed += 1;
+            driveBackfill.byStatus[result.status] = (driveBackfill.byStatus[result.status] || 0) + 1;
+            if (result.status === 'error' && driveBackfill.errors.length < 50) {
+              driveBackfill.errors.push({ uuid: result.uuid, error: result.error });
+            }
+          },
+        });
+        driveBackfill.total = report.total ?? driveBackfill.processed;
+        driveBackfill.bytes = summarizeOffloadResults(report.results || []).bytes;
+        console.info('[drive] rattrapage terminé', JSON.stringify(driveBackfill.byStatus));
+      })()
+        .catch((error) => {
+          driveBackfill.errors.push({ error: String(error?.message || error) });
+          console.warn('[drive] rattrapage interrompu :', error?.message || error);
+        })
+        .finally(() => {
+          driveBackfill.running = false;
+          driveBackfill.finishedAt = new Date().toISOString();
+        });
+      return driveBackfill;
+    },
+
+    getDriveBackfillStatus() {
+      return { ...driveBackfill, byStatus: { ...driveBackfill.byStatus }, errors: [...driveBackfill.errors] };
     },
   };
 };

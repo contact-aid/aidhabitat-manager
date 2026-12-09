@@ -50,6 +50,9 @@ import 'visit_report/photos_tab.dart';
 import 'visit_report/recommendations_tab.dart';
 import 'visit_report/plans_tab.dart';
 import 'visit_report/summary_tab.dart';
+import '../services/app_error_log.dart';
+import '../services/pending_saves.dart';
+import '../services/visit_ai_notes.dart' show replaceNoteText;
 
 /// In-memory cache of the last active tab index per dossier, so navigating
 /// away from the visit report and back returns the user to the same tab
@@ -529,19 +532,10 @@ class _VisitReportScreenState extends State<VisitReportScreen>
     // A newer edit in either editor supersedes a pending popup save, including
     // one whose SQLite read was already in flight when focus changed.
     if (_liveText['$patientId::$tabKey'] != text) return;
-    List<dynamic> strokes = const [];
-    if (existingJson != null && existingJson.isNotEmpty) {
-      try {
-        final decoded = jsonDecode(existingJson);
-        if (decoded is Map<String, dynamic>) {
-          // Short-circuit if nothing actually changed — avoids spamming
-          // sync_operations while the user pauses typing.
-          if (decoded['text']?.toString() == text) return;
-          strokes = (decoded['strokes'] as List?) ?? const [];
-        }
-      } catch (_) {}
-    }
-    final merged = jsonEncode({'version': 1, 'text': text, 'strokes': strokes});
+    // Ne remplace que le texte : traits, cases médicales et reçus de
+    // l'assistant de visite sont conservés (cf. replaceNoteText).
+    final merged = replaceNoteText(existingJson, text);
+    if (merged == null) return;
     await _dataService.saveNoteDrawingJson(
       patientId: patientId,
       tabKey: tabKey,
@@ -597,8 +591,44 @@ class _VisitReportScreenState extends State<VisitReportScreen>
       if (decoded is Map<String, dynamic>) {
         return decoded['text']?.toString() ?? '';
       }
-    } catch (_) {}
+    } catch (error, stack) {
+      logSwallowedError('visit_report_screen._extractTextFromDrawingJson', error, stack);
+    }
     return '';
+  }
+
+  /// Texte à mettre dans la pop-up (ou la fenêtre détachée) au moment où
+  /// l'ergo l'ouvre : exactement ce que la case affiche.
+  ///
+  /// Avant, on reprenait d'abord le dernier texte retenu en mémoire
+  /// (`_liveText`), mis à jour seulement quand l'ergo tape. Si la note avait
+  /// changé depuis par un autre chemin (synchro avec l'iPad, paragraphe ajouté
+  /// par l'assistant de visite, rechargement), ce souvenir était périmé : la
+  /// pop-up s'ouvrait sur une ancienne version, différente de la case (bug du
+  /// 08/12). Désormais on enregistre d'abord ce qui attend encore d'être
+  /// écrit, puis on relit la note enregistrée, qui est la version à jour.
+  Future<String> _currentNoteTextForEditor(String sourceTab) async {
+    final patientId = _dossier.patient.id;
+    final key = '$patientId::$sourceTab';
+    final pendingPopupSave = _saveDebounce.remove(key);
+    final pendingText = _liveText[key];
+    if (pendingPopupSave != null && pendingPopupSave.isActive) {
+      pendingPopupSave.cancel();
+      if (pendingText != null) {
+        await _persistNoteText(patientId, sourceTab, pendingText);
+      }
+    }
+    // Saisie dans la case encore en attente d'écriture (délai de frappe).
+    await PendingSaves.flushAll();
+    final existingJson = await _dataService.fetchNoteDrawingJson(
+      patientId: patientId,
+      tabKey: sourceTab,
+      pageNumber: 0,
+    );
+    if (existingJson == null) return pendingText ?? '';
+    final text = _extractTextFromDrawingJson(existingJson);
+    _liveText[key] = text;
+    return text;
   }
 
   /// Web fallback : ouvre un modal plein écran qui édite la même note.
@@ -606,14 +636,7 @@ class _VisitReportScreenState extends State<VisitReportScreen>
   /// même mécanisme `liveText`, et persistés toutes les 400 ms via le
   /// pipeline `_persistNoteText`.
   Future<void> _openNoteModalFallback(String sourceTab) async {
-    final existingJson = await _dataService.fetchNoteDrawingJson(
-      patientId: _dossier.patient.id,
-      tabKey: sourceTab,
-      pageNumber: 0,
-    );
-    final initialText =
-        _liveText['${_dossier.patient.id}::$sourceTab'] ??
-        _extractTextFromDrawingJson(existingJson);
+    final initialText = await _currentNoteTextForEditor(sourceTab);
     if (!mounted) return;
     await showSoftDialog<void>(
       context: context,
@@ -864,14 +887,7 @@ class _VisitReportScreenState extends State<VisitReportScreen>
   /// sync via the 1-second polling in [NoteWindowScreen].
   Future<void> _openNoteInSeparateWindow(String sourceTab) async {
     final patientId = _dossier.patient.id;
-    final existingJson = await _dataService.fetchNoteDrawingJson(
-      patientId: patientId,
-      tabKey: sourceTab,
-      pageNumber: 0,
-    );
-    final initialText =
-        _liveText['${_dossier.patient.id}::$sourceTab'] ??
-        _extractTextFromDrawingJson(existingJson);
+    final initialText = await _currentNoteTextForEditor(sourceTab);
 
     // Sur web : on tente d'ouvrir une VRAIE fenêtre browser détachée
     // (popup window avec les pastilles macOS rouge/jaune/vert). Marche

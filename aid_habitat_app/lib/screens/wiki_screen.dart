@@ -24,6 +24,7 @@ import '../services/web_file_picker.dart';
 import '../services/wiki_repository.dart';
 import '../services/wiki_search.dart';
 import '../services/wiki_share_image.dart';
+import '../services/app_error_log.dart';
 
 class WikiScreen extends StatefulWidget {
   const WikiScreen({super.key});
@@ -77,7 +78,9 @@ class _WikiScreenState extends State<WikiScreen> {
         _availableTags = _extractTags(refreshed);
         _isLoading = false;
       });
-    } catch (_) {}
+    } catch (error, stack) {
+      logSwallowedError('wiki_screen._refetchFromCacheAfterPull', error, stack);
+    }
   }
 
   @override

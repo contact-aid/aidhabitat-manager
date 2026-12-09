@@ -1,5 +1,17 @@
 import 'dart:math' as math;
 
+/// En dessous de 2 min, un enregistrement terminé volontairement est jugé
+/// inutile (faux départ, essai) : il n'est ni envoyé ni conservé.
+const visitMinimumRecordingSeconds = 120;
+
+/// Seul un arrêt volontaire (bouton Stop) peut écarter un enregistrement
+/// court. Une capture interrompue (app coupée, durée maximale) est toujours
+/// gardée : elle peut être un morceau d'une visite plus longue.
+bool isTooShortVisitRecording({
+  required double seconds,
+  required bool interrupted,
+}) => !interrupted && seconds < visitMinimumRecordingSeconds;
+
 /// Decodes native meter snapshots while retaining exactly four voice samples.
 /// The history has a fixed length: shift its values, never remove/add entries.
 
@@ -20,12 +32,17 @@ class VisitAudioMeter {
   bool active = false;
   bool interrupted = false;
 
+  /// Micro momentanément pris par autre chose (appel, Siri, appareil photo) :
+  /// la visite continue et la capture reprend seule.
+  bool paused = false;
+
   void reset() {
     _levels.fillRange(0, 4, 0);
     level = 0;
     duration = 0;
     active = false;
     interrupted = false;
+    paused = false;
   }
 
   void update(Map<String, dynamic> snapshot) {
@@ -43,6 +60,7 @@ class VisitAudioMeter {
     duration = rawDuration.toDouble();
     active = snapshot['active'] as bool;
     interrupted = snapshot['interrupted'] == true;
+    paused = snapshot['paused'] == true;
     for (var i = 0; i < _levels.length - 1; i++) {
       _levels[i] = _levels[i + 1];
     }
