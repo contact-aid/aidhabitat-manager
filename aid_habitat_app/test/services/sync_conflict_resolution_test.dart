@@ -299,6 +299,41 @@ void main() {
     },
   );
 
+  for (final keepLocal in [true, false]) {
+    test(
+      'second and third floor flags can be reviewed (keepLocal=$keepLocal)',
+      () async {
+        await dossiers.updateHousing('dossier-1', {
+          'second_floor': 1,
+          'third_floor': 1,
+          'surface': 90,
+        });
+        expect((await payload())['updates']['secondFloor'], 1);
+        await conflict('housing');
+        final raw = remote(version: _new);
+        (raw['housing'] as Map)['secondFloor'] = false;
+        (raw['housing'] as Map)['thirdFloor'] = true;
+        (raw['housing'] as Map)['surface'] = 100;
+        final review = (await dossiers.reviewConflicts('dossier-1', raw)).single;
+        expect(review.localValues['secondFloor'], 1);
+        expect(review.remoteValues['secondFloor'], anyOf(0, false));
+        await dossiers.resolveReviewedConflict(review, keepLocal: keepLocal);
+        final saved = (await db.query('housings')).single;
+        expect(saved['second_floor'], keepLocal ? 1 : 0);
+        expect(saved['third_floor'], 1);
+        expect(saved['surface'], keepLocal ? 90 : 100);
+        final ops = await db.query('sync_operations');
+        if (keepLocal) {
+          expect(ops.single['status'], 'pending');
+          expect((await payload())['updates']['secondFloor'], 1);
+        } else {
+          expect(ops.where((op) => op['status'] != 'completed'), isEmpty);
+        }
+        expect(await db.query('sync_conflict_history'), hasLength(1));
+      },
+    );
+  }
+
   for (final answer in [true, false]) {
     test(
       'entered accessibility answer $answer resumes against an empty server field',

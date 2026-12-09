@@ -246,6 +246,23 @@ class DossierRepository {
                 now: now,
               )
             : _buildDossierPayload(raw: raw, now: now);
+        if (type == 'housing') {
+          // `_buildHousingPayload` (partagé avec la synchro normale) ne
+          // relit pas les cases « 2e étage » / « 3e étage » : le serveur
+          // les renvoie pourtant (`secondFloor` / `thirdFloor`). Sans elles,
+          // une modification de logement qui les contient ne pouvait pas
+          // être comparée (« Valeur distante absente pour secondFloor »,
+          // déc. 2026) et restait bloquée pour toujours. On les ajoute ici,
+          // pour la seule comparaison, sans changer la synchro normale.
+          for (final level in const {
+            'secondFloor': 'second_floor',
+            'thirdFloor': 'third_floor',
+          }.entries) {
+            if (raw.containsKey(level.key)) {
+              columns[level.value] = _asBoolInt(raw[level.key]);
+            }
+          }
+        }
         final mapper = type == 'patient'
             ? _mapPatientFieldsToApi
             : type == 'housing'
