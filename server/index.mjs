@@ -2592,6 +2592,28 @@ const parseRoomsBreakdownJson = (raw) => {
   return null;
 };
 
+// Base CRM (NocoDB v3) : l'API écrit les choix de liste dans les colonnes
+// numériques `…_id`, mais le lien NocoDB du même nom n'est pas mis à jour.
+// Relire seulement le lien rendait la valeur vide à l'app, qui la renvoyait
+// vide ; le serveur refusait d'effacer la valeur saisie et la file de synchro
+// tournait en boucle (rapport bloqué en « Connexion perdue », 10/12/2026).
+// Le numéro fait foi quand il désigne une référence connue ; sinon le lien.
+let relationLabelIndex = null;
+const buildRelationLabelIndex = (references) => Object.fromEntries(
+  ['caisses', 'caissesComp', 'situations', 'statuts', 'dependances', 'communes'].map((kind) => [
+    kind,
+    new Map((references?.[kind] || []).map((record) => [String(record.id ?? record.Id), refLabel(record)])),
+  ]),
+);
+const relationLabel = (record, linkField, idField, kind) => {
+  const id = field(record, idField);
+  if (id != null && id !== '') {
+    const label = relationLabelIndex?.[kind]?.get(String(id));
+    if (label) return label;
+  }
+  return refLabel(field(record, linkField));
+};
+
 const mapPatient = (beneficiaryRecord, appBeneficiaryId) => ({
   id: String(appBeneficiaryId),
   firstName: stringValue(field(beneficiaryRecord, 'prenom')),
@@ -2611,10 +2633,10 @@ const mapPatient = (beneficiaryRecord, appBeneficiaryId) => ({
         invalidityTxt: stringValue(field(beneficiaryRecord, 'reconnaissance_invalidité_mdph_txt')),
         homeHelp: Boolean(field(beneficiaryRecord, 'aide_a_domicile')),
         homeHelpTxt: stringValue(field(beneficiaryRecord, 'aide_a_domicile_txt')),
-        dependenceTxt: stringValue(field(beneficiaryRecord, 'dependance_particuliere_txt')).trim() || refLabel(field(beneficiaryRecord, 'dependance_particuliere')),
+        dependenceTxt: stringValue(field(beneficiaryRecord, 'dependance_particuliere_txt')).trim() || relationLabel(beneficiaryRecord, 'dependance_particuliere', 'dependances_particulieres_id', 'dependances'),
         numeroSecuriteSociale: stringValue(field(beneficiaryRecord, 'numero_securite_sociale_monsieur')),
-        caisseRetraitePrincipale: refLabel(field(beneficiaryRecord, 'caisse_retraite_principale')),
-        caissesRetraiteComplementaires: refLabel(field(beneficiaryRecord, 'caisse_retraite_secondaire')),
+        caisseRetraitePrincipale: relationLabel(beneficiaryRecord, 'caisse_retraite_principale', 'caisses_de_retraite_id', 'caisses'),
+        caissesRetraiteComplementaires: relationLabel(beneficiaryRecord, 'caisse_retraite_secondaire', 'caisses_de_retraite_complementaires_id', 'caissesComp'),
       },
       ...((field(beneficiaryRecord, 'prenom_occupant_2') || field(beneficiaryRecord, 'nom_occupant_2') || field(beneficiaryRecord, 'date_naissance_madame')) ? [{
         firstName: stringValue(field(beneficiaryRecord, 'prenom_occupant_2')),
@@ -2625,7 +2647,7 @@ const mapPatient = (beneficiaryRecord, appBeneficiaryId) => ({
     ];
   })(),
   address: stringValue(field(beneficiaryRecord, 'adresse_logement')),
-  city: stringValue(field(beneficiaryRecord, 'ville_libre')) || refLabel(field(beneficiaryRecord, 'commune')),
+  city: stringValue(field(beneficiaryRecord, 'ville_libre')) || relationLabel(beneficiaryRecord, 'commune', 'communes_id', 'communes'),
   cityId: field(beneficiaryRecord, 'communes_id') ? String(field(beneficiaryRecord, 'communes_id')) : '',
   zipCode: stringValue(field(beneficiaryRecord, 'code_postal_libre')) || stringValue(field(beneficiaryRecord, 'code_postal')),
   phone: stringValue(field(beneficiaryRecord, 'telephone')),
@@ -2635,9 +2657,9 @@ const mapPatient = (beneficiaryRecord, appBeneficiaryId) => ({
   birthDateMme: field(beneficiaryRecord, 'date_naissance_madame') || null,
   occupant1BirthDate: field(beneficiaryRecord, 'date_naissance_monsieur') || null,
   occupant2BirthDate: field(beneficiaryRecord, 'date_naissance_madame') || null,
-  familySituation: normalizeLabelForMatch(refLabel(field(beneficiaryRecord, 'situation_proprietaire'))).startsWith('pacs')
-    ? 'Pacsé' : refLabel(field(beneficiaryRecord, 'situation_proprietaire')),
-  occupationStatus: normalizeOccupation(refLabel(field(beneficiaryRecord, 'statut_occupation'))),
+  familySituation: normalizeLabelForMatch(relationLabel(beneficiaryRecord, 'situation_proprietaire', 'situation_proprietaire_id1', 'situations')).startsWith('pacs')
+    ? 'Pacsé' : relationLabel(beneficiaryRecord, 'situation_proprietaire', 'situation_proprietaire_id1', 'situations'),
+  occupationStatus: normalizeOccupation(relationLabel(beneficiaryRecord, 'statut_occupation', 'statut_occupation_id1', 'statuts')),
   numberPeople: toNumber(field(beneficiaryRecord, 'nombre_personnes')),
   // This is derived data; do not manufacture a stored baseline.
   incomeCategory: stringValue(field(beneficiaryRecord, 'categorie_revenu_calculee')),
@@ -2647,7 +2669,7 @@ const mapPatient = (beneficiaryRecord, appBeneficiaryId) => ({
   invalidityTxt: stringValue(field(beneficiaryRecord, 'reconnaissance_invalidité_mdph_txt')),
   homeHelp: Boolean(field(beneficiaryRecord, 'aide_a_domicile')),
   homeHelpTxt: stringValue(field(beneficiaryRecord, 'aide_a_domicile_txt')),
-  dependenceTxt: stringValue(field(beneficiaryRecord, 'dependance_particuliere_txt')).trim() || refLabel(field(beneficiaryRecord, 'dependance_particuliere')),
+  dependenceTxt: stringValue(field(beneficiaryRecord, 'dependance_particuliere_txt')).trim() || relationLabel(beneficiaryRecord, 'dependance_particuliere', 'dependances_particulieres_id', 'dependances'),
   trustedPerson: {
     name: stringValue(field(beneficiaryRecord, 'personne_confiance')),
     phone: stringValue(field(beneficiaryRecord, 'telephone_personne_confiance')),
@@ -2657,8 +2679,8 @@ const mapPatient = (beneficiaryRecord, appBeneficiaryId) => ({
   numeroSecuriteSocialeMadame: stringValue(field(beneficiaryRecord, 'numero_securite_sociale_madame')),
   occupant1SocialSecurityNumber: stringValue(field(beneficiaryRecord, 'numero_securite_sociale_monsieur')),
   occupant2SocialSecurityNumber: stringValue(field(beneficiaryRecord, 'numero_securite_sociale_madame')),
-  caisseRetraitePrincipale: refLabel(field(beneficiaryRecord, 'caisse_retraite_principale')),
-  caissesRetraiteComplementaires: refLabel(field(beneficiaryRecord, 'caisse_retraite_secondaire')),
+  caisseRetraitePrincipale: relationLabel(beneficiaryRecord, 'caisse_retraite_principale', 'caisses_de_retraite_id', 'caisses'),
+  caissesRetraiteComplementaires: relationLabel(beneficiaryRecord, 'caisse_retraite_secondaire', 'caisses_de_retraite_complementaires_id', 'caissesComp'),
   // Fix 2026-05-11 : exposition de l'`updatedAt` NocoDB pour
   // l'optimistic concurrency côté Flutter. Sans ce champ, le client
   // tombait sur `createdAt` (figé) et envoyait `expectedUpdatedAt`
@@ -3908,6 +3930,7 @@ const getReferences = async (appUser) => {
 };
 
 const getDossiersForApp = async (appUser) => {
+  await loadRelationLabels();
   const [beneficiaires, dossiers, logements, contextes, infosAdmin] = await Promise.all([
     queryAll(TABLES.beneficiaires, { fields: FIELD_SETS.beneficiaires }),
     queryAll(TABLES.dossiers, { fields: FIELD_SETS.dossiers }),
@@ -3985,6 +4008,7 @@ const getDossiersForApp = async (appUser) => {
  */
 const getDossierByIdForApp = async (dossierId, appUser) => {
   if (!dossierId) return null;
+  await loadRelationLabels();
 
   // 1. Charge UN seul dossier par uuid_source.
   const escapedId = String(dossierId).replace(/[(),]/g, '');
@@ -4281,8 +4305,19 @@ const loadBeneficiaryReferenceSets = async () => {
   ]);
 
   beneficiaryReferenceSetsCache = { communes, situations, statuts, dependances, caisses, caissesComp, baremesAnah };
+  relationLabelIndex = buildRelationLabelIndex(beneficiaryReferenceSetsCache);
   beneficiaryReferenceSetsCachedAt = Date.now();
   return beneficiaryReferenceSetsCache;
+};
+
+// Un échec de lecture des références ne doit pas bloquer la liste des
+// dossiers : on retombe alors sur la lecture du lien seul.
+const loadRelationLabels = async () => {
+  try {
+    await loadBeneficiaryReferenceSets();
+  } catch (error) {
+    console.warn('[relation-labels] références indisponibles', error?.message || error);
+  }
 };
 
 const selectBaremeAnah = (records, householdSize) => {
