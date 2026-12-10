@@ -269,8 +269,18 @@ class DossierRepository {
             ? _mapHousingFieldsToApi
             : _mapDossierFieldsToApi;
         final remoteApi = mapper(columns);
+        // Textes « 2e / 3e étage » : calculés sur l'appareil à partir des
+        // pièces, envoyés au serveur qui n'a aucune colonne pour eux et ne
+        // les renvoie donc jamais. Les exiger côté serveur bloquait pour
+        // toujours toute modification de logement avec un 2e étage
+        // (« Valeur distante absente pour second_floor_desc », dossiers
+        // Schiltmans et Fremy, déc. 2026). Ils suivent les pièces
+        // (`roomsBreakdown`), qui elles sont bien comparées.
+        bool localOnly(String key) =>
+            type == 'housing' && _kHousingLocalOnlyKeys.contains(key);
         for (final key in updates.keys) {
           if (!remoteExists) continue;
+          if (localOnly(key)) continue;
           final rawKey = key == 'occupant1BirthDate' ? 'birthDate' : key;
           if (!raw.containsKey(rawKey) || !remoteApi.containsKey(key)) {
             throw StateError('Valeur distante absente pour $key.');
@@ -293,7 +303,9 @@ class DossierRepository {
             selectedColumns[column.key] = column.value;
           }
         }
-        if (selectedColumns.isEmpty && remoteExists) {
+        if (selectedColumns.isEmpty &&
+            remoteExists &&
+            !updates.keys.every(localOnly)) {
           throw StateError('Aucun champ resoluble.');
         }
         reviews.add(
@@ -306,7 +318,11 @@ class DossierRepository {
             localValues: Map.unmodifiable(updates),
             remoteValues: Map.unmodifiable({
               for (final key in updates.keys)
-                key: remoteExists ? remoteApi[key] : null,
+                key: localOnly(key)
+                    ? updates[key]
+                    : remoteExists
+                    ? remoteApi[key]
+                    : null,
             }),
             remoteColumns: Map.unmodifiable(selectedColumns),
             localRowId: type == 'patient'
@@ -326,6 +342,13 @@ class DossierRepository {
       return reviews;
     });
   }
+
+  /// Colonnes de logement envoyées telles quelles mais jamais stockées ni
+  /// renvoyées par le serveur (pas de colonne NocoDB dédiée).
+  static const _kHousingLocalOnlyKeys = {
+    'second_floor_desc',
+    'third_floor_desc',
+  };
 
   static const _secondaryFields = <String, Map<String, String>>{
     'contexte_de_vie': {

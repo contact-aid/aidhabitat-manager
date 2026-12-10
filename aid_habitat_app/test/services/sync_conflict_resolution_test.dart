@@ -334,6 +334,48 @@ void main() {
     );
   }
 
+  for (final keepLocal in [true, false]) {
+    test(
+      'second floor description (local only) does not block review (keepLocal=$keepLocal)',
+      () async {
+        await dossiers.updateHousing('dossier-1', {
+          'second_floor': 1,
+          'second_floor_desc': 'Chambre, Salle de bain',
+          'surface': 90,
+        });
+        expect(
+          (await payload())['updates']['second_floor_desc'],
+          'Chambre, Salle de bain',
+        );
+        await conflict('housing');
+        final raw = remote(version: _new);
+        (raw['housing'] as Map)['secondFloor'] = false;
+        (raw['housing'] as Map)['surface'] = 100;
+        expect(
+          (raw['housing'] as Map).containsKey('second_floor_desc'),
+          isFalse,
+        );
+        final review = (await dossiers.reviewConflicts(
+          'dossier-1',
+          raw,
+        )).single;
+        expect(
+          review.localValues['second_floor_desc'],
+          'Chambre, Salle de bain',
+        );
+        expect(
+          review.remoteValues['second_floor_desc'],
+          'Chambre, Salle de bain',
+        );
+        await dossiers.resolveReviewedConflict(review, keepLocal: keepLocal);
+        final saved = (await db.query('housings')).single;
+        expect(saved['second_floor'], keepLocal ? 1 : 0);
+        expect(saved['surface'], keepLocal ? 90 : 100);
+        expect(await db.query('sync_conflict_history'), hasLength(1));
+      },
+    );
+  }
+
   for (final answer in [true, false]) {
     test(
       'entered accessibility answer $answer resumes against an empty server field',
