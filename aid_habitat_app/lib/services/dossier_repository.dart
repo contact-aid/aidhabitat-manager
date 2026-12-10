@@ -104,6 +104,33 @@ class DossierRepository {
     );
   }
 
+  Future<String> describeConflictOperations(String dossierId) async {
+    final db = await _database.database;
+    final rows = await db.query(
+      'dossiers',
+      columns: ['patient_local_id', 'remote_dossier_id'],
+      where: 'local_id = ?',
+      whereArgs: [dossierId],
+    );
+    if (rows.length != 1) return 'Dossier local introuvable ($dossierId).';
+    final operations = await db.query(
+      'sync_operations',
+      columns: ['id', 'entity_type', 'operation_type', 'last_error', 'updated_at'],
+      where:
+          "status = 'conflict' AND ((entity_type = 'patient' AND entity_local_id = ?) OR (entity_type != 'patient' AND entity_local_id = ?))",
+      whereArgs: [rows.single['patient_local_id'], dossierId],
+      orderBy: 'created_at, id',
+    );
+    final lines = <String>[
+      'dossier=$dossierId distant=${rows.single['remote_dossier_id']} '
+          'conflits=${operations.length}',
+      for (final op in operations)
+        '${op['entity_type']}/${op['operation_type']} ${op['id']} '
+            '(${op['updated_at']}) : ${op['last_error'] ?? '-'}',
+    ];
+    return lines.join(' | ');
+  }
+
   static String _remoteIdentity(Object? remoteId, String localId) {
     final value = remoteId?.toString().trim();
     return value == null || value.isEmpty ? localId : value;
@@ -219,6 +246,23 @@ class DossierRepository {
                 now: now,
               )
             : _buildDossierPayload(raw: raw, now: now);
+        if (type == 'housing') {
+          // `_buildHousingPayload` (partagé avec la synchro normale) ne
+          // relit pas les cases « 2e étage » / « 3e étage » : le serveur
+          // les renvoie pourtant (`secondFloor` / `thirdFloor`). Sans elles,
+          // une modification de logement qui les contient ne pouvait pas
+          // être comparée (« Valeur distante absente pour secondFloor »,
+          // déc. 2026) et restait bloquée pour toujours. On les ajoute ici,
+          // pour la seule comparaison, sans changer la synchro normale.
+          for (final level in const {
+            'secondFloor': 'second_floor',
+            'thirdFloor': 'third_floor',
+          }.entries) {
+            if (raw.containsKey(level.key)) {
+              columns[level.value] = _asBoolInt(raw[level.key]);
+            }
+          }
+        }
         final mapper = type == 'patient'
             ? _mapPatientFieldsToApi
             : type == 'housing'
