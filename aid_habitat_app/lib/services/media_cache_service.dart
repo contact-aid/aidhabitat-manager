@@ -315,6 +315,50 @@ class MediaCacheService {
     }
   }
 
+  /// Plafond du cache web `web_media_cache` (copies locales de photos et
+  /// documents déjà présents sur le serveur).
+  static const int webMediaCacheMaxBytes = 150 * 1024 * 1024;
+
+  /// Supprime les entrées les plus anciennes de `web_media_cache` au-delà
+  /// de [maxBytes]. Sur le web, SQLite WASM recharge toute la base depuis
+  /// IndexedDB à chaque ouverture : sans plafond, ce cache grossissait à
+  /// chaque photo ou PDF consulté jusqu'à rendre l'ouverture trop lente
+  /// (écran « Stockage local indisponible »). Ne touche à aucune donnée
+  /// saisie : seulement à des copies re-téléchargeables. Retourne le
+  /// nombre d'entrées supprimées.
+  Future<int> pruneWebMediaCache({
+    int maxBytes = webMediaCacheMaxBytes,
+    DatabaseExecutor? database,
+  }) async {
+    final db = database ?? await LocalDatabase.instance.database;
+    final rows = await db.rawQuery(
+      'SELECT url_hash, length(bytes) AS size FROM web_media_cache '
+      'ORDER BY fetched_at DESC, url_hash DESC',
+    );
+    var kept = 0;
+    final stale = <String>[];
+    for (final row in rows) {
+      final size = (row['size'] as num?)?.toInt() ?? 0;
+      if (kept + size <= maxBytes) {
+        kept += size;
+      } else {
+        stale.add(row['url_hash'] as String);
+      }
+    }
+    for (var i = 0; i < stale.length; i += 200) {
+      final chunk = stale.sublist(
+        i,
+        i + 200 > stale.length ? stale.length : i + 200,
+      );
+      await db.delete(
+        'web_media_cache',
+        where: 'url_hash IN (${List.filled(chunk.length, '?').join(',')})',
+        whereArgs: chunk,
+      );
+    }
+    return stale.length;
+  }
+
   Future<Uint8List?> webCachedFetch(
     String url, {
     Map<String, String>? headers,
