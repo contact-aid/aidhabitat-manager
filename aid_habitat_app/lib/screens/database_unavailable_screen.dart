@@ -2,9 +2,17 @@ import 'package:flutter/material.dart';
 import 'package:lucide_icons/lucide_icons.dart';
 
 class DatabaseUnavailableScreen extends StatefulWidget {
-  const DatabaseUnavailableScreen({super.key, required this.onRetry});
+  const DatabaseUnavailableScreen({
+    super.key,
+    required this.onRetry,
+    this.details,
+  });
 
   final Future<void> Function() onRetry;
+
+  /// Cause technique courte (délai, quota, navigation privée…), affichée
+  /// pour que l'utilisateur puisse la transmettre au support.
+  final String? details;
 
   @override
   State<DatabaseUnavailableScreen> createState() =>
@@ -49,6 +57,16 @@ class _DatabaseUnavailableScreenState extends State<DatabaseUnavailableScreen> {
                   "Les fichiers locaux sont conserv\u00e9s. L'application ne peut pas les ouvrir pour le moment.",
                   textAlign: TextAlign.center,
                 ),
+                if (widget.details?.trim().isNotEmpty ?? false) ...[
+                  const SizedBox(height: 12),
+                  SelectableText(
+                    widget.details!.trim(),
+                    textAlign: TextAlign.center,
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(context).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 24),
                 FilledButton.icon(
                   onPressed: _retrying ? null : _retry,

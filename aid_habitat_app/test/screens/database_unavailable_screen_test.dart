@@ -53,4 +53,16 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(find.text('R\u00e9essayer'), findsOneWidget);
   });
+
+  testWidgets('shows the technical cause when known', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DatabaseUnavailableScreen(
+          onRetry: () async {},
+          details: 'QuotaExceededError',
+        ),
+      ),
+    );
+    expect(find.text('QuotaExceededError'), findsOneWidget);
+  });
 }

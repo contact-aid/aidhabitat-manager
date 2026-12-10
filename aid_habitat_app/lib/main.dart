@@ -4,7 +4,12 @@ import 'dart:convert';
 import 'dart:ui' show PlatformDispatcher;
 
 import 'package:flutter/foundation.dart'
-    show kDebugMode, kIsWeb, defaultTargetPlatform, TargetPlatform;
+    show
+        kDebugMode,
+        kIsWeb,
+        defaultTargetPlatform,
+        TargetPlatform,
+        visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -26,6 +31,7 @@ import 'services/auth_service.dart';
 import 'services/connectivity_service.dart';
 import 'services/data_service.dart';
 import 'services/file_drop_listener.dart';
+import 'services/media_cache_service.dart';
 import 'services/pencil_interaction_service.dart';
 import 'services/references_service.dart';
 import 'services/sync_engine.dart';
@@ -221,16 +227,42 @@ Future<void> main(List<String> args) async {
   }
 
   try {
-    await DataService().initialize().timeout(const Duration(seconds: 8));
-  } catch (_) {
+    // Sur le web, SQLite WASM recharge TOUT le fichier de la base depuis
+    // IndexedDB en mémoire avant la première requête (et télécharge
+    // sqlite3.wasm à la première visite). Avec un gros cache de photos et
+    // de documents, ça dépasse largement 8 s sur un ordinateur ordinaire :
+    // l'écran « Stockage local indisponible » apparaissait alors à chaque
+    // ouverture alors que la base allait très bien. On laisse donc plus de
+    // temps sur le web. « Réessayer » reprend la même ouverture en cours
+    // (LocalDatabase partage le Future), sans la relancer de zéro.
+    await DataService().initialize().timeout(localStoreOpenTimeout());
+  } catch (error, stack) {
+    // ignore: avoid_print
+    print('[bootstrap] local store unavailable: $error');
+    // ignore: avoid_print
+    print(stack);
     // Do not start auth, pulls or editors against an inaccessible local store.
     runApp(
       MaterialApp(
         debugShowCheckedModeBanner: false,
-        home: DatabaseUnavailableScreen(onRetry: () => main(args)),
+        home: DatabaseUnavailableScreen(
+          onRetry: () => main(args),
+          details: describeLocalStoreError(error),
+        ),
       ),
     );
     return;
+  }
+  if (kIsWeb) {
+    // Garde le cache web des photos/documents sous un plafond, pour que
+    // la base locale (rechargée en entier à chaque ouverture) ne grossisse
+    // plus sans fin. Ne touche qu'au cache de fichiers déjà sur le serveur.
+    // ignore: discarded_futures
+    MediaCacheService().pruneWebMediaCache().catchError((Object e) {
+      // ignore: avoid_print
+      print('[bootstrap] web media cache prune failed: $e');
+      return 0;
+    });
   }
   // On iOS the previous process is gone: recover its interrupted writes now,
   // not after 72 hours. A fixed startup cutoff excludes writes started by this
@@ -818,4 +850,23 @@ TextTheme _buildAppTextTheme() {
     labelLarge: readable.labelLarge?.copyWith(fontSize: 14),
     titleSmall: readable.titleSmall?.copyWith(fontSize: 14),
   );
+}
+
+/// Délai laissé à l'ouverture de la base locale avant d'afficher l'écran
+/// « Stockage local indisponible ».
+@visibleForTesting
+Duration localStoreOpenTimeout({bool web = kIsWeb}) =>
+    web ? const Duration(seconds: 60) : const Duration(seconds: 8);
+
+/// Texte court affiché sous l'écran de secours, pour savoir POURQUOI la
+/// base ne s'ouvre pas (délai, quota plein, navigation privée…).
+@visibleForTesting
+String describeLocalStoreError(Object error) {
+  if (error is TimeoutException) {
+    return "Délai dépassé : l'ouverture des données locales prend plus de "
+        '${localStoreOpenTimeout().inSeconds} s. Patientez quelques secondes '
+        'puis appuyez sur Réessayer.';
+  }
+  final text = error.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
+  return text.length > 300 ? '${text.substring(0, 300)}…' : text;
 }

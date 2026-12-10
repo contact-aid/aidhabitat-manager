@@ -71,6 +71,11 @@ dependencies:
   # disponible sur cette cible — origin isolation Safari + sandbox iOS
   # protègent la PWA.
   sqflite_common_ffi_web: ^0.4.5+4
+  # sqlite3 >= 3.3.3 corrige le plantage à l'ouverture d'une base IndexedDB
+  # contenant des blocs au-delà de la fin du fichier (« Invalid typed array
+  # length: -4096 », écran « Stockage local indisponible » sur la webapp,
+  # simolus3/sqlite3.dart#380). Plafond < 3.4 : pas de refonte IndexedDB.
+  sqlite3: '>=3.3.4 <3.4.0'
   fl_chart: ^1.1.1
   scribble: ^0.10.0+1
   connectivity_plus: ^6.1.4
