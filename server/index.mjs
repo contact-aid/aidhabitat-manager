@@ -501,7 +501,7 @@ const FIELD_SETS = {
   referencesNom: ['nom'],
   ergotherapeutes: ['uuid_source', 'nom', 'prenom', 'email', 'user_id', 'nom_etablissement_id', 'User', 'etablissements_id', 'etablissement', 'mot_de_passe', 'profile_photo_base64'],
   communes: ['nom', 'code_postal', 'epci_id1', 'epci'],
-  baremesAnah: ['libelle', 'nombre_personnes', 'annee_plafond'],
+  baremesAnah: ['libelle', 'nombre_personnes', 'annee_plafond', 'revenu_tres_modeste', 'revenu_modeste', 'revenu_intermediaire'],
   caissesRetraiteComplementaires: ['nom', 'numero_telephone_contact', 'aide_complementaire', 'a_une_aide_specifique', 'metadata_json'],
   wikiTags: ['uuid_source', 'tags'],
   wiki: ['uuid_source', 'titre', 'photos', 'photo_base64', 'contenu', 'wiki_tags_id', 'wiki_tags'],
@@ -2614,6 +2614,44 @@ const relationLabel = (record, linkField, idField, kind) => {
   return refLabel(field(record, linkField));
 };
 
+// Même cause pour la catégorie de revenus : `categorie_revenu_calculee` est
+// une formule NocoDB qui lit les plafonds du barème par le lien
+// `categorie_revenu`. Depuis la bascule sur la base CRM, l'API ne remplit que
+// `categorie_revenu_id1` : la formule reste vide pour les bénéficiaires créés
+// ou modifiés depuis (signalé le 14/12/2026), et l'app n'affiche aucune
+// catégorie. On la recalcule alors depuis le RFR et les barèmes ANAH, avec la
+// même règle que l'app (barème du foyer le plus récent).
+let incomeBaremes = [];
+const occupantCountOf = (beneficiaryRecord) => {
+  const stored = Number(field(beneficiaryRecord, 'nombre_personnes'));
+  if (Number.isFinite(stored) && stored > 0) return stored;
+  const occupants = parseOccupantsJson(field(beneficiaryRecord, 'occupants_json'));
+  if (occupants.length > 0) return occupants.length;
+  return (field(beneficiaryRecord, 'prenom_occupant_2') || field(beneficiaryRecord, 'nom_occupant_2')) ? 2 : 1;
+};
+const incomeCategoryFromBaremes = (beneficiaryRecord) => {
+  const revenue = Number(field(beneficiaryRecord, 'revenu_fiscal_reference'));
+  if (!Number.isFinite(revenue) || revenue <= 0) return '';
+  const bareme = selectBaremeAnah(incomeBaremes, occupantCountOf(beneficiaryRecord));
+  if (!bareme) return '';
+  const threshold = (name) => {
+    const value = Number(field(bareme, name));
+    return Number.isFinite(value) && value > 0 ? value : null;
+  };
+  const tresModeste = threshold('revenu_tres_modeste');
+  const modeste = threshold('revenu_modeste');
+  const intermediaire = threshold('revenu_intermediaire');
+  if (tresModeste == null && modeste == null && intermediaire == null) return '';
+  if (tresModeste != null && revenue <= tresModeste) return 'Très modeste';
+  if (modeste != null && revenue <= modeste) return 'Modeste';
+  if (intermediaire != null && revenue <= intermediaire) return 'Intermédiaire';
+  return 'Supérieur';
+};
+const incomeCategoryOf = (beneficiaryRecord) => (
+  stringValue(field(beneficiaryRecord, 'categorie_revenu_calculee')).trim()
+  || incomeCategoryFromBaremes(beneficiaryRecord)
+);
+
 const mapPatient = (beneficiaryRecord, appBeneficiaryId) => ({
   id: String(appBeneficiaryId),
   firstName: stringValue(field(beneficiaryRecord, 'prenom')),
@@ -2662,7 +2700,7 @@ const mapPatient = (beneficiaryRecord, appBeneficiaryId) => ({
   occupationStatus: normalizeOccupation(relationLabel(beneficiaryRecord, 'statut_occupation', 'statut_occupation_id1', 'statuts')),
   numberPeople: toNumber(field(beneficiaryRecord, 'nombre_personnes')),
   // This is derived data; do not manufacture a stored baseline.
-  incomeCategory: stringValue(field(beneficiaryRecord, 'categorie_revenu_calculee')),
+  incomeCategory: incomeCategoryOf(beneficiaryRecord),
   fiscalRevenue: toNumber(field(beneficiaryRecord, 'revenu_fiscal_reference')),
   apa: Boolean(field(beneficiaryRecord, 'beneficiaire_apa')),
   invalidity: Boolean(field(beneficiaryRecord, 'reconnaissance_invalidite_mdph')),
@@ -4306,6 +4344,7 @@ const loadBeneficiaryReferenceSets = async () => {
 
   beneficiaryReferenceSetsCache = { communes, situations, statuts, dependances, caisses, caissesComp, baremesAnah };
   relationLabelIndex = buildRelationLabelIndex(beneficiaryReferenceSetsCache);
+  incomeBaremes = baremesAnah;
   beneficiaryReferenceSetsCachedAt = Date.now();
   return beneficiaryReferenceSetsCache;
 };
