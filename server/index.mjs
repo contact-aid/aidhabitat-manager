@@ -7727,7 +7727,17 @@ app.patch('/api/beneficiaires/:patientId', requireAuth, async (req, res, next) =
       if (sendConflictIfStale(req, res, beneficiaryRecord)) return;
     }
 
-    if (conditionalSyncEnabled) {
+    // Some app fields have no column of their own: the income category is
+    // derived server-side from the ANAH scales, and an unmatched list label is
+    // a no-op by design. A change made only of such fields maps to an empty
+    // patch; the guarded writer rejects that as SYNC_MUTATION_INVALID forever,
+    // blocking the device's queue. Nothing to store: confirm like the dossier
+    // route does, and let the next pull bring the server value back.
+    if (Object.keys(fields).length === 0) {
+      console.warn('[patient] mise à jour sans colonne à écrire, acquittée sans écriture', {
+        patientId, keys: Object.keys(updates).filter((key) => key !== 'concurrency' && key !== 'expectedUpdatedAt'),
+      });
+    } else if (conditionalSyncEnabled) {
       if (await applyConditionalSync(req, res, {
         tableId: TABLES.beneficiaires, record: beneficiaryRecord, fields,
         mapBaseline: (base) => mapBeneficiaryBaselineToFields(
