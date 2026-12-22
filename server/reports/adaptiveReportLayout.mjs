@@ -121,10 +121,11 @@ export function reportOccupants(patient = {}) {
   return occupants;
 }
 
+const enabled = value => [true, 1, '1', 'true'].includes(value);
+
 // Only affirmative occupant statuses contribute; stale details after unchecking
 // a box must not reappear. The primary legacy fields remain a fallback.
 export function reportOccupantStatuses(patient = {}) {
-  const enabled = value => [true, 1, '1', 'true'].includes(value);
   const apa = [], mdph = [];
   for (const [index, occupant] of reportOccupants(patient).entries()) {
     const label = `Occupant ${index + 1}`;
@@ -135,6 +136,21 @@ export function reportOccupantStatuses(patient = {}) {
     if (enabled(occupant.invalidity)) mdph.push(`${label} ${String(occupant.invalidityTxt ?? '').trim() || 'Oui'}${invalidityDetails ? ` : ${invalidityDetails}` : ''}`);
   }
   return { apa: apa.join(', '), mdph: mdph.join(', ') };
+}
+
+// One line per occupant receiving home help. `primaryDisplay` is the value
+// already resolved for the main beneficiary (« Oui », « Non » or the details);
+// a single-person household keeps it as is, without an occupant label.
+export function reportHomeHelp(patient = {}, primaryDisplay = 'Non') {
+  const occupants = reportOccupants(patient);
+  if (occupants.length === 1) return primaryDisplay;
+  const lines = occupants.flatMap((occupant, index) => {
+    const display = index === 0 ? primaryDisplay
+      : enabled(occupant.homeHelp) ? occupant.homeHelpTxt : 'Non';
+    if (display === 'Non') return [];
+    return [`Occupant ${index + 1} : ${String(display ?? '').replace(/\s+/g, ' ').trim() || 'Oui'}`];
+  });
+  return lines.join('\n') || 'Non';
 }
 
 export async function drawBeneficiaryOccupants(pdfDoc, page, patient, view, { primaryMobilityAppendix = false } = {}) {
@@ -225,9 +241,18 @@ export async function drawBeneficiaryOccupants(pdfDoc, page, patient, view, { pr
   y -= 22; statusText('Bénéficiaire APA', statuses.apa);
   y -= 22; statusText('Reconnaissance d’invalidité MDPH', statuses.mdph);
   y -= 22;
-  const helpLines = wrapReportLines(`Aide à domicile : ${view.homeHelpDisplay}`, regular, 10, 510);
-  if (helpLines.length > 2) details.push(`Aide à domicile : ${view.homeHelpDisplay}`);
-  for (const [i, line] of (helpLines.length > 2 ? [helpLines[0], 'Voir suite'] : helpLines).entries()) text(line, y - i * 12);
+  const help = `Aide à domicile : ${reportHomeHelp(patient, view.homeHelpDisplay)}`;
+  let helpLines = wrapReportLines(help, regular, 10, 510);
+  // Three lines fit above the frame border. Beyond that, keep one shortened
+  // line per occupant so nobody disappears, with the full text in the
+  // continuation.
+  if (helpLines.length > 3) {
+    details.push(help);
+    const perOccupant = help.split('\n').map(line => wrapReportLines(line, regular, 10, 440));
+    helpLines = occupants.length === 1 ? [helpLines[0], 'Voir suite']
+      : perOccupant.map(lines => lines.length > 1 ? `${lines[0]}… (voir suite)` : lines[0]);
+  }
+  for (const [i, line] of helpLines.entries()) text(line, y - i * 12);
   return details.join('\n\n');
 }
 
