@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
 import { generateVisitReport } from './reports/generateVisitReport.mjs';
-import { reportOccupants, reportOccupantStatuses, wrapReportLines } from './reports/adaptiveReportLayout.mjs';
+import { reportHomeHelp, reportOccupants, reportOccupantStatuses, wrapReportLines } from './reports/adaptiveReportLayout.mjs';
 import { resolveReportPigPloermel } from './reports/pigPloermel.mjs';
 async function extract(bytes) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(),'adaptive-report-'));
@@ -96,6 +96,39 @@ test('PDF displays occupant-specific APA and MDPH instead of household values',a
  assert.match(page,/Bénéficiaire APA : Occupant 1 GIR 4, Occupant 3 GIR 6/);
  assert.match(page,/Reconnaissance d.invalidité MDPH : Occupant 1 Entre 50 et 79%, Occupant 3 80%/);
  assert(!page.includes('Occupant 2 GIR'));
+});
+
+test('home help names each occupant concerned and ignores unchecked stale details', () => {
+  const occupants = [
+    {homeHelp:false, homeHelpTxt:''},
+    {homeHelp:true, homeHelpTxt:'ménage,\nrepas'},
+    {homeHelp:'1', homeHelpTxt:''},
+  ];
+  assert.equal(reportHomeHelp({numberPeople:3, occupants}, 'Non'), 'Occupant 2 : ménage, repas\nOccupant 3 : Oui');
+  assert.equal(reportHomeHelp({numberPeople:3, occupants}, 'courses'), 'Occupant 1 : courses\nOccupant 2 : ménage, repas\nOccupant 3 : Oui');
+  assert.equal(reportHomeHelp({occupants:[{}, {homeHelp:false, homeHelpTxt:'PÉRIMÉ'}]}, 'Non'), 'Non');
+  assert.equal(reportHomeHelp({occupants:[{homeHelp:true}]}, 'ménage'), 'ménage');
+});
+
+test('PDF shows the second occupant home help when the first has none', async () => {
+  const [first, second] = patient.occupants;
+  const {bytes} = await generateVisitReport({dossier:{patient:{...patient, numberPeople:2, homeHelp:false, occupants:[
+    {...first, homeHelp:false}, {...second, homeHelp:true, homeHelpTxt:'ménage, repas, toilette et habillage'},
+  ]}}, fetchImageBytes:async()=>null});
+  const page = (await extract(bytes)).split('\f')[2];
+  assert.match(page, /Aide à domicile : Occupant 2 : ménage, repas, toilette et habillage/);
+});
+
+test('PDF keeps every occupant visible when home help details overflow', async () => {
+  const {bytes} = await generateVisitReport({dossier:{patient:{...patient, homeHelp:true, homeHelpTxt:'ménage et courses '.repeat(30)+'FIN_AIDE_1', occupants:
+    patient.occupants.map((o, i) => ({...o, homeHelp:true, homeHelpTxt:i === 0 ? '' : 'toilette et habillage '.repeat(30)+`FIN_AIDE_${i + 1}`})),
+  }}, fetchImageBytes:async()=>null});
+  const text = await extract(bytes);
+  const page = text.split('\f')[2];
+  for (const n of [1, 2, 3]) {
+    assert.match(page, new RegExp(`Occupant ${n} : .*voir suite`));
+    assert(text.includes(`FIN_AIDE_${n}`));
+  }
 });
 
 test('health details follow each occupant GIR and disability percentage only when enabled', () => {
