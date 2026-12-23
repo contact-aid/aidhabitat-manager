@@ -1092,7 +1092,7 @@ function buildViewModel({
     // alimenté par l'UI depuis l'unification des notes Sanitaires.
     // Fallback : le champ legacy si la note partagée est absente.
     observationsEquipements: String(
-      observations?.observationEquipements || wc.observationEquipementsUtilisation || '',
+      observations?.observationEquipements ?? wc.observationEquipementsUtilisation ?? '',
     ).trim(),
   };
 
@@ -1108,7 +1108,7 @@ function buildViewModel({
     projetSouhaitUsage: String(observations?.projetSouhaitUsage || '').trim(),
     resumePreconisations: String(observations?.resumePreconisations || '').trim(),
     observationEquipements: String(
-      observations?.observationEquipements || wc.observationEquipementsUtilisation || '',
+      observations?.observationEquipements ?? wc.observationEquipementsUtilisation ?? '',
     ).trim(),
   };
 

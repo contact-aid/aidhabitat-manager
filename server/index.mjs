@@ -3,7 +3,7 @@ import { fitWikiImageDataUrl } from './wikiImage.mjs';
 import { wikiImagePatch } from './wikiLibrarySync.mjs';
 import { normalizeHousingAccessBaseline, sameHousingSourceVersion } from './housingNullableAccess.mjs';
 import { createJournaledHousingWriter } from './housingWriteJournal.mjs';
-import { joinReportNotePagesText } from './reports/noteText.mjs';
+import { mergeReportObservations, resolveVisitOverlayNotes } from './reports/visitOverlayNotes.mjs';
 import { retirementFundLabelsForReport } from './reports/retirementFundNames.mjs';
 import { resolveReportPigPloermel } from './reports/pigPloermel.mjs';
 import { assertCollectionMutationAllowed } from './collectionMutationContract.mjs';
@@ -6577,14 +6577,14 @@ const fetchContexteNotePagesForPatient = async (patientId, dossierId) => {
  *                                   par sous-section pour les dossiers déjà
  *                                   saisis avant cette unification.
  *
- * Assemble les textes distincts des pages d'un même tabKey
- * (séparateur double-newline) si l'ergo a fait défiler plusieurs
- * pages dans le NotesWidget. Renvoie un objet plat avec :
+ * Reprend le texte affiché dans l'app (page 0). Les textes des autres
+ * pages ne sont assemblés que pour les notes historiques sans texte en
+ * page 0. Renvoie un objet plat avec :
  *   - `projet` : page 7 PDF
  *   - `resume` : page 7 PDF
  *   - `accessibilite` : page 5 PDF (Observations1)
- * Si aucune note n'existe pour un tabKey, le champ correspondant
- * est `null`.
+ *   - `sanitaires` : page 6 PDF (obs)
+ * `null` = note jamais écrite ; chaîne vide = note vidée par l'ergo.
  */
 const fetchVadOverlayNotesForReport = async (patientId, dossierId) => {
   if (!patientId) {
@@ -6661,93 +6661,33 @@ const fetchVadOverlayNotesForReport = async (patientId, dossierId) => {
         tabKey: 'WC-Config. & équipements',
       }),
     ]);
-    const joinPages = (pages, options) => {
-      const filtered = asArray(pages)
-        .filter((pg) => !!pg)
-        // Filtre scope : on accepte les notes dont le scopeId est :
-        //  • absent (note legacy ou patient-level)
-        //  • égal au dossierId (note vraiment scoped au dossier)
-        //  • égal au patientId (cas réel : Flutter `saveDrawingJson` ne
-        //    push PAS de dossierId dans le payload, donc le sync_service
-        //    fallback `scopeId = patientId`. Sans ce 3ème cas, TOUTES
-        //    les notes Préconisations / Contexte / SDB / WC se voyaient
-        //    rejetées et le PDF restait vide — bug reporté 2026-04-29).
-        .filter((pg) => {
-          if (!dossierId) return true;
-          const scopeId = pg?.scopeId;
-          if (!scopeId) return true;
-          const s = String(scopeId);
-          if (s === String(dossierId)) return true;
-          if (patientId && s === String(patientId)) return true;
-          return false;
-        })
-        .sort((a, b) => Number(a.pageNumber) - Number(b.pageNumber));
-      const text = joinReportNotePagesText(filtered, options);
-      // An explicitly cleared canonical observation must also suppress legacy fallback.
-      if (options?.canonicalPageZero && filtered.some((pg) => {
-        if (Number(pg.pageNumber) !== 0) return false;
-        try { return JSON.parse(String(pg.drawingJson || '{}')).noteTextInitialized === true; }
-        catch { return false; }
-      })) return text;
-      return text || null;
-    };
-    // `accessibilite` du PDF (page 5 / champ `Observations1` =
-    // « Observations sur l'accessibilité ») : priorité au tabKey
-    // unifié `Accessibilité-Notes` (note partagée entre toutes les
-    // sous-sections). Fallback : on assemble les anciens tabKeys par
-    // sous-section pour les dossiers historiques (Général + Extérieur
-    // + Équipements). Une fois le déploiement passé, la note unifiée
-    // gagne automatiquement.
-    const accSharedText = joinPages(accSharedPages);
-    const accGeneralText = joinPages(accGeneralPages);
-    const accNiveauxText = joinPages(accNiveauxPages);
-    const accExterieurText = joinPages(accExterieurPages);
-    const legacyEquipText = joinPages(legacyEquipPages);
-    const accessibilite = (() => {
-      if (accSharedText && accSharedText.trim()) return accSharedText;
-      // Fix 2026-05-15 : on inclut `accNiveauxText` (tabKey
-      // `Accessibilité-Niveaux`) qui était auparavant omis — la note
-      // saisie dans la sous-section « Niveaux » du panneau
-      // Accessibilité ne remontait pas dans le rapport PDF.
-      const mergedLegacy = [
-        accGeneralText,
-        accNiveauxText,
-        accExterieurText,
-        legacyEquipText,
-      ]
-        .filter((s) => typeof s === 'string' && s.trim())
-        .join('\n\n');
-      return mergedLegacy.trim() ? mergedLegacy : null;
-    })();
-    // `sanitaires` du PDF (page 6 / champ `obs` = « Observations sur
-    // les équipements et utilisation ») : priorité au tabKey unifié
-    // `Sanitaires-Notes` (note partagée SDB+WC depuis 2026-04-29).
-    // Fallback : concat des anciens tabKeys séparés au cas où un
-    // dossier historique aurait encore des lignes legacy après le
-    // déploiement de la migration.
-    const sanitairesUnifiedText = joinPages(sanitairesUnifiedPages, { canonicalPageZero: true });
-    const sdbText = joinPages(sdbPages);
-    const wcText = joinPages(wcPages);
-    const sanitaires = (() => {
-      if (sanitairesUnifiedText !== null) {
-        return sanitairesUnifiedText;
-      }
-      const merged = [sdbText, wcText]
-        .filter((s) => typeof s === 'string' && s.trim())
-        .join('\n\n');
-      return merged.trim() ? merged : null;
-    })();
-    // Diagnostic verbose retiré 2026-05-04 (audit) — exposait IDs
-    // patient/dossier en clair dans les Vercel Functions Logs (donnée
-    // santé indirecte). Le bug "obs vide" était lié au champ manquant
-    // `observationEquipements` dans `observationsView` (cf. fix
-    // generateVisitReport.mjs), rien à voir avec ces compteurs.
-    return {
-      projet: joinPages(projetPages),
-      resume: joinPages(resumePages),
-      accessibilite,
-      sanitaires,
-    };
+    // Filtre scope : on accepte les notes dont le scopeId est :
+    //  • absent (note legacy ou patient-level)
+    //  • égal au dossierId (note vraiment scoped au dossier)
+    //  • égal au patientId (cas réel : Flutter `saveDrawingJson` ne
+    //    push PAS de dossierId dans le payload, donc le sync_service
+    //    fallback `scopeId = patientId`. Sans ce 3ème cas, TOUTES
+    //    les notes Préconisations / Contexte / SDB / WC se voyaient
+    //    rejetées et le PDF restait vide — bug reporté 2026-04-29).
+    const inScope = (pages) => asArray(pages).filter((pg) => {
+      if (!pg) return false;
+      if (!dossierId || !pg.scopeId) return true;
+      return [String(dossierId), String(patientId)].includes(String(pg.scopeId));
+    });
+    // Le rapport imprime le texte affiché dans l'app : un texte effacé ne
+    // revient ni par une autre page, ni par une ancienne copie, ni par un
+    // ancien champ (cf. reports/visitOverlayNotes.mjs). Les anciens tabKeys
+    // ne servent que si la note partagée n'a jamais été écrite.
+    return resolveVisitOverlayNotes({
+      projet: inScope(projetPages),
+      resume: inScope(resumePages),
+      accessibilite: inScope(accSharedPages),
+      accessibiliteLegacy: [
+        accGeneralPages, accNiveauxPages, accExterieurPages, legacyEquipPages,
+      ].map(inScope),
+      sanitaires: inScope(sanitairesUnifiedPages),
+      sanitairesLegacy: [sdbPages, wcPages].map(inScope),
+    });
   } catch (error) {
     console.warn('[report] échec fetchVadOverlayNotes :', error?.message || error);
     return {
@@ -7349,41 +7289,8 @@ app.post(
     // sous-sections de l'onglet Accessibilité (cf.
     // `_kSharedAccessibiliteNotesTabKey` côté Flutter et
     // `fetchVadOverlayNotesForReport.accessibilite` côté serveur).
-    const observations = (() => {
-      const base = legacyObservations || {
-        id: null,
-        dossierId,
-        observationEquipements: '',
-        projetSouhaitUsage: '',
-        resumePreconisations: '',
-      };
-      return {
-        ...base,
-        projetSouhaitUsage:
-          (vadOverlayNotes.projet && vadOverlayNotes.projet.trim()) ||
-          base.projetSouhaitUsage,
-        resumePreconisations:
-          (vadOverlayNotes.resume && vadOverlayNotes.resume.trim()) ||
-          base.resumePreconisations,
-        // `observationEquipements` alimente `obs` page 6 PDF
-        // (« Observations sur les équipements et utilisation »).
-        // Source 2026-04-29 : concat des notes panneau Salle de bain
-        // + WC (cf. fetchVadOverlayNotesForReport.sanitaires).
-        // Fallback : observation legacy de `observations_synthese` pour
-        // les dossiers historiques.
-        observationEquipements: (() => {
-          const fromNotes =
-            (vadOverlayNotes.sanitaires &&
-              vadOverlayNotes.sanitaires.trim()) || '';
-          const fromLegacy = String(base.observationEquipements || '').trim();
-          return fromNotes || fromLegacy;
-        })(),
-        accessibiliteObservation:
-          (vadOverlayNotes.accessibilite &&
-              vadOverlayNotes.accessibilite.trim()) ||
-          null,
-      };
-    })();
+    // Une note vidée par l'ergo reste vide : pas de retour à l'ancien texte.
+    const observations = mergeReportObservations(legacyObservations, vadOverlayNotes, dossierId);
 
     const pigPloermelResolved = await resolveReportPigPloermel(dossierId, { token: process.env.AIRTABLE_TOKEN });
     const ergoProfile = await resolveReportErgoProfile({ dossier, appUser: req.appUser });
