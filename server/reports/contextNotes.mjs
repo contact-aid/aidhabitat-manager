@@ -1,10 +1,12 @@
 import { joinReportNotePagesText } from './noteText.mjs';
+import { latestNotePages } from './visitOverlayNotes.mjs';
 
 export const CONTEXT_TEXT_INITIALIZED = 'contextTextV2Initialized';
 const environmentKey = 'Bénéficiaire-Notes';
 const habitsKey = 'Contexte de vie-Habitudes';
 
-export function contextNotesForReport(pages = []) {
+export function contextNotesForReport(allPages = []) {
+  const pages = latestNotePages(allPages);
   const text = (canonicalKey, legacyKeys) => {
     const canonical = pages.filter(p => p?.tabKey === canonicalKey);
     const zero = canonical.find(p => Number(p.pageNumber) === 0);
