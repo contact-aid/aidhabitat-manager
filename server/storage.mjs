@@ -75,16 +75,23 @@ const SUBCHUNK_STRIDE = 1000;
  */
 let _documentChunksTableId = null;
 
+export const documentChunksTableName = (env = process.env) =>
+  String(env.NOCODB_MOBILE_DOCUMENT_CHUNKS_TABLE_NAME || '').trim() || 'mobile_document_chunks';
+
 const getDocumentChunksTableId = async () => {
   if (_documentChunksTableId) return _documentChunksTableId;
   const payload = await callNocoTool('getTablesList');
   const tables = Array.isArray(payload) ? payload : (payload?.records || []);
+  // Même réglage que mobileSyncStore.mjs : sur la base CRM la table s'appelle
+  // « Ergo - mobile_document_chunks ». Sans lui, tout fichier envoyé en
+  // morceaux (>= 1,5 Mo) était refusé depuis la bascule du 09/12/2026.
+  const tableName = documentChunksTableName();
   const found = tables.find((t) =>
-    String(t?.title || '').trim().toLowerCase() === 'mobile_document_chunks',
+    String(t?.title || '').trim().toLowerCase() === tableName.toLowerCase(),
   );
   if (!found?.id) {
     throw new Error(
-      'Table NocoDB `mobile_document_chunks` introuvable — '
+      `Table NocoDB \`${tableName}\` introuvable — `
       + 'vérifier la connexion NocoDB et le schéma.',
     );
   }
