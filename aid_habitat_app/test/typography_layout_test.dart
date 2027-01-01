@@ -283,53 +283,6 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('manual dossier refresh obeys connectivity at $width px', (
-      tester,
-    ) async {
-      tester.view.devicePixelRatio = 1;
-      tester.view.physicalSize = Size(width, 800);
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-      var refreshCount = 0;
-
-      Widget screen({required bool online, bool refreshing = false}) =>
-          MaterialApp(
-            home: Scaffold(
-              body: DossiersListScreen(
-                dossiers: const [],
-                onSelectDossier: (_) {},
-                isOnline: online,
-                isRefreshingDossiers: refreshing,
-                onRefreshDossiers: () async => refreshCount++,
-              ),
-            ),
-          );
-      final refreshButton = find.byWidgetPredicate(
-        (widget) => widget is ElevatedButton,
-      );
-
-      await tester.pumpWidget(screen(online: false));
-      expect(tester.widget<ElevatedButton>(refreshButton).onPressed, isNull);
-      expect(tester.takeException(), isNull);
-
-      await tester.pumpWidget(screen(online: true));
-      final refresh = tester.getTopLeft(refreshButton);
-      final refreshShape =
-          tester.widget<ElevatedButton>(refreshButton).style!.shape!.resolve({})
-              as RoundedRectangleBorder;
-      expect(refreshShape.borderRadius, BorderRadius.circular(999));
-      final title = tester.getTopLeft(find.text('Mes dossiers'));
-      expect(refresh.dx, greaterThan(title.dx));
-      await tester.tap(find.text('Actualiser'));
-      await tester.pump();
-      expect(refreshCount, 1);
-      expect(tester.takeException(), isNull);
-
-      await tester.pumpWidget(screen(online: true, refreshing: true));
-      expect(tester.widget<ElevatedButton>(refreshButton).onPressed, isNull);
-      expect(tester.takeException(), isNull);
-    });
-
     for (final toDocuments in [true, false]) {
       testWidgets(
         'space shortcut stays visible at $width px (documents: $toDocuments)',

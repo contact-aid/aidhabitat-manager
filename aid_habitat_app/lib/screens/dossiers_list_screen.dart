@@ -8,7 +8,6 @@ import 'package:lucide_icons/lucide_icons.dart';
 import '../components/beneficiary_badges.dart';
 import '../components/beneficiary_palettes.dart';
 import '../components/brand_colors.dart';
-import '../components/cta_text_style.dart';
 import '../components/soft_transitions.dart';
 import '../models/types.dart';
 import '../services/references_service.dart';
@@ -46,17 +45,13 @@ bool _matchesBucket(Dossier d, _DossierBucket b) {
 class DossiersListScreen extends StatefulWidget {
   final List<Dossier> dossiers;
   final Function(Dossier) onSelectDossier;
-  final Future<void> Function()? onRefreshDossiers;
   final bool isOnline;
-  final bool isRefreshingDossiers;
 
   const DossiersListScreen({
     super.key,
     required this.dossiers,
     required this.onSelectDossier,
-    this.onRefreshDossiers,
     this.isOnline = true,
-    this.isRefreshingDossiers = false,
   });
 
   @override
@@ -347,70 +342,13 @@ class _DossiersListScreenState extends State<DossiersListScreen> {
         ),
       ],
     );
-    final refreshButton = Tooltip(
-      message: widget.isOnline
-          ? 'Actualiser les dossiers de ce profil'
-          : 'Connexion Internet requise',
-      child: ElevatedButton.icon(
-        onPressed: widget.isOnline && !widget.isRefreshingDossiers
-            ? widget.onRefreshDossiers
-            : null,
-        style: ElevatedButton.styleFrom(
-          backgroundColor: const Color(0xFF866B9A),
-          foregroundColor: Colors.white,
-          disabledBackgroundColor: const Color(0xFFE5E7EB),
-          disabledForegroundColor: const Color(0xFF6B7280),
-          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 17),
-          elevation: 0,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(999),
-          ),
-        ),
-        icon: widget.isRefreshingDossiers
-            ? const SizedBox(
-                width: 18,
-                height: 18,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-            : const Icon(Icons.refresh, size: 20),
-        label: Text(
-          widget.isRefreshingDossiers ? 'Actualisation…' : 'Actualiser',
-          style: kCtaTextStyle.copyWith(
-            color: widget.isOnline && !widget.isRefreshingDossiers
-                ? Colors.white
-                : const Color(0xFF6B7280),
-          ),
-        ),
-      ),
-    );
     return Padding(
       padding: const EdgeInsets.all(32.0),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // L'action reste en haut à droite, au-dessus des filtres.
-          LayoutBuilder(
-            builder: (context, constraints) => constraints.maxWidth < 460
-                ? Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Align(
-                        alignment: Alignment.centerRight,
-                        child: refreshButton,
-                      ),
-                      const SizedBox(height: 12),
-                      heading,
-                    ],
-                  )
-                : Row(
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: [
-                      Expanded(child: heading),
-                      const SizedBox(width: 16),
-                      refreshButton,
-                    ],
-                  ),
-          ),
+          // La liste se met à jour seule : le CRM tient les visites à jour.
+          heading,
           const SizedBox(height: 24),
 
           // ─── Contrôles : recherche (icône à gauche) + tri + EPCI.
