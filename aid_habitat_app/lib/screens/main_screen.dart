@@ -13,7 +13,6 @@ import 'anah_screen.dart';
 import 'dashboard_screen.dart';
 import 'dossier_workspace_screen.dart';
 import 'dossiers_list_screen.dart';
-import 'dossier_refresh_preview_dialog.dart';
 import 'dossier_screen.dart';
 import 'retirement_funds_combined_screen.dart';
 import 'settings_screen.dart';
@@ -77,7 +76,6 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   Dossier? _lastDossierTreeSelected;
   int _pendingSyncCount = 0;
   bool _isSyncing = false;
-  bool _isRefreshingDossiersManually = false;
   bool _isLoading = true;
   bool _isOffline = false;
   String? _lastSyncError;
@@ -343,104 +341,6 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
 
   void _handleSyncNow() {
     _syncEngine.requestFullSync();
-  }
-
-  Future<void> _refreshCurrentUserDossiers() async {
-    if (_isRefreshingDossiersManually ||
-        _isOffline ||
-        ConnectivityService().isOffline ||
-        widget.remoteSessionExpired) {
-      return;
-    }
-    setState(() => _isRefreshingDossiersManually = true);
-    try {
-      final skippedItems = <String>{};
-      void collectSkipped(Map<String, dynamic> result) {
-        for (final item in (result['skipped'] as List?) ?? const []) {
-          if (item is Map) {
-            skippedItems.add(
-              '${item['profile']}:${item['id']}:${item['reason']}',
-            );
-          }
-        }
-      }
-
-      final sessionReady = await _authService.resumePendingRemoteSession();
-      if (!sessionReady) throw StateError('Session distante indisponible');
-      if (!mounted || _isOffline || ConnectivityService().isOffline) return;
-      final shouldImportAirtable = kIsWeb
-          ? widget.currentUser.role == LocalUserRole.admin ||
-                widget.currentUser.role == LocalUserRole.ergo ||
-                widget.currentUser.role == LocalUserRole.technician
-          : widget.currentUser.ergoLabel?.trim().toLowerCase() == 'coralie';
-      if (kIsWeb && shouldImportAirtable) {
-        final preview = await _dataService.previewCurrentDossiersRefresh();
-        if (!mounted) return;
-        final selectedIds = await showDossierRefreshPreviewDialog(
-          context,
-          preview,
-        );
-        if (selectedIds == null) return;
-        if (selectedIds.isNotEmpty) {
-          final result = await _dataService.applyCurrentDossiersRefresh(
-            preview['previewId'].toString(),
-            selectedIds,
-          );
-          collectSkipped(result);
-        }
-      } else if (shouldImportAirtable) {
-        var remaining = 1;
-        for (var batch = 0; batch < 100 && remaining > 0; batch++) {
-          final result = await _dataService.syncCurrentCoralieDossiers();
-          collectSkipped(result);
-          remaining = (result['remaining'] as num?)?.toInt() ?? 0;
-        }
-        if (remaining > 0) {
-          throw StateError('Actualisation Airtable incomplète');
-        }
-        if (kIsWeb) {
-          var notesRemaining = 1;
-          for (var batch = 0; batch < 100 && notesRemaining > 0; batch++) {
-            final result = await _dataService.importCurrentCoralieNotes();
-            collectSkipped(result);
-            notesRemaining = (result['remaining'] as num?)?.toInt() ?? 0;
-          }
-          if (notesRemaining > 0) {
-            throw StateError('Import des notes Airtable incomplet');
-          }
-        }
-      }
-      // GET /api/dossiers is scoped by the authenticated server session:
-      // only ADMIN receives every dossier; other profiles receive their own.
-      final refreshed = await _dataService.refreshDossierRecordsFromRemote();
-      if (!refreshed) throw StateError('Actualisation distante impossible');
-      if (!await _refreshDossiers()) {
-        throw StateError('Lecture locale des dossiers impossible');
-      }
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            skippedItems.isEmpty
-                ? 'Dossiers actualisés.'
-                : 'Dossiers actualisés. ${skippedItems.length} élément(s) non importé(s).',
-          ),
-        ),
-      );
-    } catch (error) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            error.toString().contains('(409)')
-                ? 'Les dossiers ont changé ou la prévisualisation a expiré. Relancez Actualiser.'
-                : 'Actualisation impossible. Vérifiez la connexion.',
-          ),
-        ),
-      );
-    } finally {
-      if (mounted) setState(() => _isRefreshingDossiersManually = false);
-    }
   }
 
   Future<void> _retrySyncOrReview() async {
@@ -1071,9 +971,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
         return DossiersListScreen(
           dossiers: _dossiers,
           onSelectDossier: _handleSelectDossier,
-          onRefreshDossiers: _refreshCurrentUserDossiers,
           isOnline: !_isOffline && !widget.remoteSessionExpired,
-          isRefreshingDossiers: _isRefreshingDossiersManually,
         );
       case 'wiki':
         return const WikiScreen();

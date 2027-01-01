@@ -33,3 +33,15 @@ configuration NocoDB de la cible pour ajouter les deux colonnes texte.
 La migration locale SQLite 27 est automatique et conserve les dossiers existants.
 Déployer ensuite l’API et le client Flutter, puis utiliser « Actualiser » pour
 prévisualiser et appliquer les métadonnées des dossiers sélectionnés.
+
+## Après Airtable : le CRM tient les visites (janvier 2027)
+
+Le bouton « Actualiser » est retiré de l'application. Le CRM crée la visite à la prise de
+rendez-vous (`clientLocalId: crm:<id>`), puis envoie par `PATCH /api/dossiers/:id` la date de
+visite, `workflowStage` (colonne `airtable_stage`) et `reportSentDate` (colonne
+`airtable_report_sent_date`). Les colonnes gardent leur nom : le classement « Visite à faire »,
+« Rapport à faire », « Rapport envoyé » ne change pas, et « Annulé » masque toujours le dossier.
+
+Les routes `/api/airtable/*` restent en place tant que d'anciennes versions de l'application
+sont installées sur les iPad. Elles, le jeton `AIRTABLE_TOKEN` et l'écran de prévisualisation
+pourront être retirés ensuite.

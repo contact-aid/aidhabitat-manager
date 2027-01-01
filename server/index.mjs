@@ -7787,6 +7787,15 @@ app.patch('/api/dossiers/:dossierId', requireAuth, async (req, res, next) => {
         ? toDatabaseDossierStatus(updates.status)
         : undefined,
       visit_date: nullableString(updates.visitDate),
+      // Étape et date d'envoi du rapport, tenues par le CRM depuis l'arrêt
+      // d'Airtable. Les colonnes gardent leur nom d'origine : l'application
+      // classe les dossiers avec (visite à faire, rapport à faire, envoyé).
+      airtable_stage: Object.prototype.hasOwnProperty.call(updates, 'workflowStage')
+        ? nullableString(updates.workflowStage)
+        : undefined,
+      airtable_report_sent_date: Object.prototype.hasOwnProperty.call(updates, 'reportSentDate')
+        ? nullableString(updates.reportSentDate)
+        : undefined,
       ergo_id: Object.prototype.hasOwnProperty.call(updates, 'ergoId')
         ? nullableString(await resolveRequestedErgoLabel(req.appUser, updates.ergoId))
         : undefined,
